@@ -14,7 +14,12 @@ leads through the existing grounded-generation worker. Approval and delivery rem
 `AGENT_PROVIDER=mock` is the default, a fixed demonstration without model calls. Real planning
 requires `USE_MOCK_AI=false`, `AGENT_PROVIDER=openai` and `OPENAI_API_KEY`; `AGENT_MODEL` defaults
 to `gpt-4o-mini`. `AI_PROVIDER` still selects the drafting model. Guests cannot run a paid planner.
-No migration or new dependency is needed. [Commands, limits and evidence](../docs/engineering-log/lead-assistant-handoff.md).
+
+LangGraph keeps track of the current search, the inspected lead IDs, and the remaining model
+turns. LangChain binds the planner's tools for each turn and passes the tool results back to
+OpenAI. A search with zero matches can end with an empty shortlist. For a nonempty proposal,
+the server checks each selected ID against the leads inspected in that import. Each request
+gets up to six planner calls. Install the locked dependencies using the setup command below.
 
 ## Prerequisites
 

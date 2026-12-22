@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sys
-import types
 from copy import deepcopy
 from uuid import UUID
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
@@ -416,21 +415,26 @@ def test_provider_failure_never_exposes_the_key(client, db_session, monkeypatch)
     lead = upload(client)
     secret = "sk-test-secret-should-never-leak"
 
-    class FailingCompletions:
-        def create(self, **kwargs):
-            raise RuntimeError(f"401 Incorrect API key provided: {secret}")
+    def unauthorized(_, request):
+        return httpx.Response(401, json={"error": {"message": f"Incorrect API key provided: {secret}"}})
 
-    class FakeOpenAI:
-        def __init__(self, api_key):
-            self.chat = types.SimpleNamespace(completions=FailingCompletions())
-
-    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=FakeOpenAI))
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", unauthorized)
     monkeypatch.setattr(ai_generation, "get_ai_client", lambda: OpenAIClient(api_key=secret))
     response = client.post(f"/api/leads/{lead['id']}/generate-outreach")
     assert response.status_code == 502
     assert secret not in response.text
-    assert "AI provider request failed (RuntimeError)" in response.json()["detail"]
+    assert response.json()["detail"] == "AI provider request failed (OpenAIAuthenticationError). No output was saved."
     assert count(db_session, AIOutput) == 0
+
+
+def draft_completion(reply, prompt_tokens, completion_tokens):
+    return httpx.Response(200, json={
+        "id": "fake-completion", "object": "chat.completion", "created": 1, "model": "gpt-test-2026",
+        "choices": [{"index": 0, "finish_reason": "stop",
+                     "message": {"role": "assistant", "content": json.dumps(reply)}}],
+        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+                  "total_tokens": prompt_tokens + completion_tokens},
+    })
 
 
 def test_real_client_output_passes_through_the_same_validation(client, db_session, monkeypatch):
@@ -440,31 +444,21 @@ def test_real_client_output_passes_through_the_same_validation(client, db_sessio
     lead = upload(client)
     captured = {}
 
-    class Completions:
-        def create(self, **kwargs):
-            captured["prompt"] = kwargs["messages"][1]["content"]
-            reply = {
-                "subject": "A question for Cascade Modular",
-                "email_body": "Hi Sarah,\n\nSynthetic Seller Co here. Is scheduling relevant for you?",
-                "lead_facts_used": ["fact-company_name", "fact-contact_name"],
-                "capabilities_used": ["cap-1"],
-                "claims_used": [],
-                "unknowns_acknowledged": ["buying_intent"],
-                "call_note": "Ask about relevance.",
-                "confidence": "low",
-            }
-            message = types.SimpleNamespace(content=json.dumps(reply))
-            return types.SimpleNamespace(
-                choices=[types.SimpleNamespace(message=message)],
-                model="gpt-test-2026",
-                usage=types.SimpleNamespace(prompt_tokens=1500, completion_tokens=300, total_tokens=1800),
-            )
+    def respond(_, request):
+        captured["prompt"] = json.loads(request.content)["messages"][1]["content"]
+        reply = {
+            "subject": "A question for Cascade Modular",
+            "email_body": "Hi Sarah,\n\nSynthetic Seller Co here. Is scheduling relevant for you?",
+            "lead_facts_used": ["fact-company_name", "fact-contact_name"],
+            "capabilities_used": ["cap-1"],
+            "claims_used": [],
+            "unknowns_acknowledged": ["buying_intent"],
+            "call_note": "Ask about relevance.",
+            "confidence": "low",
+        }
+        return draft_completion(reply, prompt_tokens=1500, completion_tokens=300)
 
-    class FakeOpenAI:
-        def __init__(self, api_key):
-            self.chat = types.SimpleNamespace(completions=Completions())
-
-    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=FakeOpenAI))
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
     monkeypatch.setattr(ai_generation, "get_ai_client", lambda: OpenAIClient(api_key="k", model="gpt-test"))
     response = client.post(f"/api/leads/{lead['id']}/generate-outreach")
     assert response.status_code == 200, response.text
@@ -486,19 +480,10 @@ def test_rejected_real_reply_still_records_its_billed_usage(client, db_session, 
     save_and_activate(client, SYNTHETIC_SELLER_PROFILE)
     lead = upload(client)
 
-    class Completions:
-        def create(self, **kwargs):
-            message = types.SimpleNamespace(content=json.dumps({"subject": "missing fields"}))
-            return types.SimpleNamespace(
-                choices=[types.SimpleNamespace(message=message)], model="gpt-test-2026",
-                usage=types.SimpleNamespace(prompt_tokens=1400, completion_tokens=20, total_tokens=1420),
-            )
+    def incomplete_draft(_, request):
+        return draft_completion({"subject": "missing fields"}, prompt_tokens=1400, completion_tokens=20)
 
-    class FakeOpenAI:
-        def __init__(self, api_key):
-            self.chat = types.SimpleNamespace(completions=Completions())
-
-    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=FakeOpenAI))
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", incomplete_draft)
     monkeypatch.setattr(ai_generation, "get_ai_client", lambda: OpenAIClient(api_key="k", model="gpt-test"))
     response = client.post(f"/api/leads/{lead['id']}/generate-outreach")
     assert response.status_code == 502

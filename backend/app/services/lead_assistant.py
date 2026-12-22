@@ -8,13 +8,18 @@ from __future__ import annotations
 
 import hashlib
 import json
-import time
+from dataclasses import dataclass
+from time import monotonic
 from uuid import uuid4
 
+from langgraph.graph import END, START, StateGraph
+from langgraph.runtime import Runtime
+from langsmith import tracing_context
 from sqlalchemy import exists, select
 from sqlalchemy.orm import Session
+from typing_extensions import TypedDict
 
-from app.ai.client import AIProviderError
+from app.ai.client import AIClient, AIProviderError
 from app.ai.tool_calling import get_agent_client
 from app.models import AIOutput, Lead, LeadBatch, WorkflowEvent
 from app.models.ai_output import PURPOSE_OPERATIONAL
@@ -29,6 +34,7 @@ from app.services.inbox import MAX_LEADS, ranking_fields, ranking_sort_key
 
 MAX_STEPS = 6
 SEARCH_LIMIT = 20
+TIME_LIMIT_SECONDS = 60
 SYSTEM = """You help select leads from ONE import for human-reviewed outreach.
 Use search_leads, then inspect_leads, then propose_leads. Search results are
 ranked by how well each company's recorded attributes match the seller's
@@ -103,6 +109,164 @@ def _inspect(record: dict, lead: Lead) -> dict:
             "unknowns": ["Buying intent", "Budget", "Current problems", "Current tools"]}
 
 
+@dataclass(frozen=True)
+class _RunContext:
+    client: AIClient
+    records: list[dict]
+    source: dict[str, Lead]
+    max_leads: int
+    started: float
+
+
+class _State(TypedDict, total=False):
+    messages: list[dict]
+    steps: list[AssistantStep]
+    usage: dict[str, int]
+    found: dict[str, dict]
+    inspected: dict[str, dict]
+    can_propose: bool
+    route: str
+    call_id: str
+    args: dict
+    step_started: float
+    status: str
+    message: str
+    proposal: list[dict]
+
+
+def _step(name: str, detail: str, started: float, *, refused: bool = False) -> AssistantStep:
+    return AssistantStep(tool=name, status="refused" if refused else "ok", detail=detail,
+                         duration_ms=round((monotonic() - started) * 1000))
+
+
+def _plan(state: _State, runtime: Runtime[_RunContext]) -> dict:
+    ctx = runtime.context
+    if len(state["steps"]) >= MAX_STEPS:
+        return {"route": END, "message": "The assistant reached its step limit. No drafts were created."}
+    started = monotonic()
+    timeout_message = "The assistant reached its time limit. No drafts were created."
+    if started - ctx.started >= TIME_LIMIT_SECONDS:
+        return {"route": END, "message": timeout_message}
+
+    # Expose only actions supported by the evidence collected so far.
+    allowed = {"search_leads"}
+    if state["found"]:
+        allowed.add("inspect_leads")
+    if state["can_propose"]:
+        allowed.add("propose_leads")
+    tools = [tool for tool in TOOLS if tool["function"]["name"] in allowed]
+
+    name = "unavailable_tool"
+    usage = state["usage"].copy()
+    try:
+        # A provider can bill an incomplete reply; a transport failure may return no counts at all.
+        ctx.client.last_usage = None
+        try:
+            turn = ctx.client.choose_tools(state["messages"], tools)
+        finally:
+            for key, value in (ctx.client.last_usage or {}).items():
+                if key in ("prompt_tokens", "completion_tokens", "total_tokens") and type(value) is int and value >= 0:
+                    usage[key] = usage.get(key, 0) + value
+        if monotonic() - ctx.started >= TIME_LIMIT_SECONDS:
+            return {"route": END, "message": timeout_message, "usage": usage,
+                    "steps": [*state["steps"], _step("planner", timeout_message, started, refused=True)]}
+        calls = turn["tool_calls"]
+        if not isinstance(calls, list) or len(calls) != 1:
+            raise ValueError("Expected one tool")
+        call = calls[0]
+        call_id = call["id"]
+        if (call.get("type") != "function" or not isinstance(call_id, str) or not 0 < len(call_id) <= 100
+                or any(msg.get("tool_call_id") == call_id for msg in state["messages"])):
+            raise ValueError("Invalid tool call")
+        requested = call["function"]["name"]
+        if not isinstance(requested, str) or requested not in TOOL_MODELS:
+            raise ValueError("Unknown tool")
+        name = requested
+        if name not in allowed:
+            raise ValueError("Tool unavailable at this step")
+        raw = call["function"]["arguments"]
+        if not isinstance(raw, str) or len(raw) > 2000:
+            raise ValueError("Invalid tool arguments")
+        args = TOOL_MODELS[name].model_validate_json(raw).model_dump(mode="json")
+        if name != "search_leads":
+            ids = args["lead_ids"]
+            if name == "inspect_leads" and not ids:
+                raise ValueError("Inspection requires a discovered lead")
+            observed = state["found"] if name == "inspect_leads" else state["inspected"]
+            if len(ids) > ctx.max_leads or len(set(ids)) != len(ids) or any(i not in observed for i in ids):
+                raise ValueError("Selection outside scope")
+        # Only the validated action enters the next turn. Discard untrusted provider prose.
+        clean_call = {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+        history = [*state["messages"], {"role": "assistant", "content": None, "tool_calls": [clean_call]}]
+        return {"route": name, "args": args, "call_id": call_id, "messages": history,
+                "usage": usage, "step_started": started}
+    except AIProviderError:
+        step = _step("planner", "Provider request failed; no automatic retry.", started, refused=True)
+        message = "The assistant could not finish its request. No drafts were created."
+    except (ValueError, KeyError, TypeError, AttributeError):
+        step = _step(name, "The requested action was outside the allowed tools, scope or limits.", started, refused=True)
+        message = "The assistant requested an invalid action and was stopped. No drafts were created."
+    return {"route": END, "steps": [*state["steps"], step], "usage": usage, "message": message}
+
+
+def _tool_result(state: _State, detail: str, **data) -> dict:
+    name = state["route"]
+    reply = {"role": "tool", "tool_call_id": state["call_id"], "content": json.dumps({"tool": name, **data})}
+    return {"messages": [*state["messages"], reply],
+            "steps": [*state["steps"], _step(name, detail, state["step_started"])]}
+
+
+def _search(state: _State, runtime: Runtime[_RunContext]) -> dict:
+    args = state["args"]
+    matches = []
+    for row in runtime.context.records:
+        if args["priority"] and row["priority"] != args["priority"]:
+            continue
+        if args["industry"] and not fit.phrase_in_text(args["industry"], row["industry"]):
+            continue
+        searchable = " ".join(row[k] or "" for k in ("company_name", "industry", "location"))
+        if args["query"] and args["query"].casefold() not in searchable.casefold():
+            continue
+        matches.append(row)
+    returned = matches[:SEARCH_LIMIT]
+    detail = f"Found {len(matches)} eligible leads; returned {len(returned)}."
+    return {**_tool_result(state, detail, leads=[_public(row) for row in returned], total_matches=len(matches)),
+            "found": {**state["found"], **{row["id"]: row for row in returned}},
+            "can_propose": bool(state["inspected"]) or not matches}
+
+
+def _inspect_leads(state: _State, runtime: Runtime[_RunContext]) -> dict:
+    rows = [_inspect(state["found"][i], runtime.context.source[i]) for i in state["args"]["lead_ids"]]
+    return {**_tool_result(state, f"Checked stored facts for {len(rows)} leads.", leads=rows),
+            "inspected": {**state["inspected"], **{row["id"]: row for row in rows}}, "can_propose": True}
+
+
+def _propose(state: _State) -> dict:
+    proposal = [state["inspected"][i] for i in state["args"]["lead_ids"]]
+    detail = f"Proposed {len(proposal)} leads; no drafts, approvals or messages created."
+    message = (f"Selected {len(proposal)} leads. Review them before preparing drafts." if proposal
+               else "No suitable leads were selected. Try different criteria or another import.")
+    return {"steps": [*state["steps"], _step("propose_leads", detail, state["step_started"])],
+            "proposal": proposal, "status": "proposed" if proposal else "no_matches", "message": message}
+
+
+def _build_graph():
+    graph = StateGraph(_State, context_schema=_RunContext)
+    graph.add_node("planner", _plan)
+    graph.add_node("search_leads", _search)
+    graph.add_node("inspect_leads", _inspect_leads)
+    graph.add_node("propose_leads", _propose)
+    graph.add_edge(START, "planner")
+    graph.add_conditional_edges("planner", lambda state: state["route"], [*TOOL_MODELS, END])
+    graph.add_edge("search_leads", "planner")
+    graph.add_edge("inspect_leads", "planner")
+    graph.add_edge("propose_leads", END)
+    return graph.compile()
+
+
+_ASSISTANT_GRAPH = _build_graph()
+
+
 def run_assistant(session: Session, task: AssistantRequest) -> AssistantResult:
     batch = session.get(LeadBatch, task.batch_id)
     if batch is None:
@@ -119,105 +283,24 @@ def run_assistant(session: Session, task: AssistantRequest) -> AssistantResult:
          "locations": profile.targeting["locations"], "contact_roles": profile.targeting["contact_roles"]}
         if profile is not None and profile.is_configured else None
     )
-    source = {str(lead.id): lead for lead in leads}
-    found: dict[str, dict] = {}
-    inspected: dict[str, dict] = {}
-    proposal: list[dict] = []
+    context = _RunContext(client, records, {str(lead.id): lead for lead in leads}, task.max_leads, monotonic())
     messages = [{"role": "system", "content": SYSTEM},
                 {"role": "user", "content": json.dumps({"request": task.request, "max_leads": task.max_leads,
                                                         "ranking_profile": ranking_profile})}]
-    steps: list[AssistantStep] = []
-    usage: dict[str, int] = {}
-    started = time.monotonic()
-    status = "stopped"
-    message = "The assistant stopped without a shortlist. Try a more specific request."
-    seen_calls: set[str] = set()
-    for _ in range(MAX_STEPS):
-        if time.monotonic() - started > 60:
-            message = "The assistant reached its time limit. No drafts were created."
-            break
-        step_start = time.monotonic()
-        name = "planner"
-        try:
-            turn = client.choose_tools(messages, TOOLS)
-            for key, value in (client.last_usage or {}).items():
-                if key in ("prompt_tokens", "completion_tokens", "total_tokens") and isinstance(value, int):
-                    usage[key] = usage.get(key, 0) + value
-            calls = turn.get("tool_calls", [])
-            if len(calls) != 1:
-                raise ValueError("Expected one tool")
-            call = calls[0]
-            if not isinstance(call["id"], str) or not call["id"] or len(call["id"]) > 100 or call["id"] in seen_calls:
-                raise ValueError("Invalid call identity")
-            seen_calls.add(call["id"])
-            name = call["function"]["name"]
-            if not isinstance(name, str) or name not in TOOL_MODELS:
-                name = "unavailable_tool"
-                raise ValueError("Unavailable tool")
-            raw = call["function"]["arguments"]
-            if not isinstance(raw, str) or len(raw) > 2000:
-                raise ValueError("Invalid tool arguments")
-            args = TOOL_MODELS[name].model_validate_json(raw)
-            result: dict = {"tool": name}
-            if name == "search_leads":
-                filtered = []
-                for row in records:
-                    if args.priority and row["priority"] != args.priority:
-                        continue
-                    # Whole words, as ranking compares them: "hospital"
-                    # must not select "Hospitality".
-                    if args.industry and not fit.phrase_in_text(args.industry, row["industry"]):
-                        continue
-                    searchable = " ".join(row[k] or "" for k in ("company_name", "industry", "location"))
-                    if args.query and args.query.casefold() not in searchable.casefold():
-                        continue
-                    filtered.append(row)
-                result["leads"] = [_public(row) for row in filtered[:SEARCH_LIMIT]]
-                result["total_matches"] = len(filtered)
-                found.update({row["id"]: row for row in filtered[:SEARCH_LIMIT]})
-                detail = f"Found {len(filtered)} eligible leads; returned {len(result['leads'])}."
-            else:
-                ids = [str(i) for i in args.lead_ids]
-                if len(set(ids)) != len(ids) or len(ids) > task.max_leads:
-                    raise ValueError("Selection exceeds request")
-                allowed = found if name == "inspect_leads" else inspected
-                if any(i not in allowed for i in ids):
-                    raise ValueError("Lead was not observed")
-                if name == "inspect_leads":
-                    result["leads"] = [_inspect(found[i], source[i]) for i in ids]
-                    inspected.update({row["id"]: row for row in result["leads"]})
-                    detail = f"Checked stored facts for {len(ids)} leads."
-                else:
-                    proposal = [inspected[i] for i in ids]
-                    status = "proposed" if proposal else "no_matches"
-                    message = (f"Selected {len(proposal)} leads. Review them before preparing drafts."
-                               if proposal else "No suitable leads were selected. Try different criteria or another import.")
-                    detail = f"Proposed {len(ids)} leads; no drafts, approvals or messages created."
-            steps.append(AssistantStep(tool=name, status="ok", detail=detail,
-                                       duration_ms=round((time.monotonic() - step_start) * 1000)))
-            if name == "propose_leads":
-                break
-            messages.append(turn)
-            messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
-        except AIProviderError:
-            steps.append(AssistantStep(tool="planner", status="refused", detail="Provider request failed; no automatic retry.",
-                                       duration_ms=round((time.monotonic() - step_start) * 1000)))
-            message = "The assistant could not finish its request. No drafts were created."
-            break
-        except (ValueError, KeyError, TypeError, AttributeError):
-            steps.append(AssistantStep(tool=name if name in TOOL_MODELS else "unavailable_tool", status="refused",
-                                       detail="The requested action was outside the allowed tools, scope or limits.",
-                                       duration_ms=round((time.monotonic() - step_start) * 1000)))
-            message = "The assistant requested an invalid action and was stopped. No drafts were created."
-            break
+    initial = _State(messages=messages, found={}, inspected={}, can_propose=False, steps=[], usage={},
+                     status="stopped", proposal=[])
+    # The graph is shared, but has no checkpointer, external trace, or state shared between requests.
+    with tracing_context(enabled=False):
+        result = _ASSISTANT_GRAPH.invoke(initial, context=context, config={"recursion_limit": MAX_STEPS * 2 + 3})
     response = AssistantResult(run_id=uuid4(), batch_id=batch.id, mode=client.name, model=client.model_revision,
-                               status=status, message=message, leads=[AssistantLead(**row) for row in proposal],
-                               steps=steps, duration_ms=round((time.monotonic() - started) * 1000), usage=usage)
+                               status=result["status"], message=result["message"],
+                               leads=[AssistantLead(**row) for row in result["proposal"]], steps=result["steps"],
+                               duration_ms=round((monotonic() - context.started) * 1000), usage=result["usage"])
     session.add(WorkflowEvent(batch_id=batch.id, event_type="assistant_run_finished", event_data={
         "run_id": str(response.run_id), "request_sha256": hashlib.sha256(task.request.encode()).hexdigest(),
         "mode": response.mode, "model": response.model, "status": response.status,
         "lead_ids": [str(lead.id) for lead in response.leads], "max_leads": task.max_leads,
-        "steps": [step.model_dump() for step in steps], "duration_ms": response.duration_ms, "usage": usage,
+        "steps": [step.model_dump() for step in response.steps], "duration_ms": response.duration_ms, "usage": response.usage,
     }))
     session.commit()
     return response

@@ -1,4 +1,4 @@
-"""Native function calling through the existing AI clients; no agent framework.
+"""Assistant provider selection and deterministic demonstration tool requests.
 
 The deterministic mock exercises the same tools, but is not an AI model.
 Only the service layer may execute a returned tool request.
@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import re
 
-from app.ai.client import AIConfigError, AIProviderError, OpenAIClient
+from app.ai.client import AIConfigError, OpenAIClient
 from app.core.config import settings
 
 
@@ -22,34 +22,6 @@ def get_agent_client():
     if settings.agent_provider == "openai":
         return OpenAIClient(settings.openai_api_key, model=settings.agent_model)
     raise AIConfigError("AGENT_PROVIDER must be mock or openai.")
-
-
-def openai_tool_turn(api_key: str, model: str, messages: list[dict], tools: list[dict]):
-    try:
-        from openai import OpenAI
-
-        # One attempt per step. A bounded tool loop must not hide SDK retries.
-        with OpenAI(api_key=api_key, base_url="https://api.openai.com/v1",
-                    timeout=15.0, max_retries=0) as client:
-            response = client.chat.completions.create(
-                model=model, messages=messages, tools=tools, tool_choice="auto",
-                parallel_tool_calls=False, max_completion_tokens=800,
-            )
-        choice = response.choices[0]
-        if choice.finish_reason not in ("stop", "tool_calls"):
-            raise ValueError("Incomplete assistant response")
-        calls = choice.message.tool_calls or []
-        turn = {"role": "assistant", "content": None,
-                "tool_calls": [{"id": c.id, "type": "function",
-                                "function": {"name": c.function.name, "arguments": c.function.arguments}}
-                               for c in calls]}
-        usage = response.usage
-        counts = ({"prompt_tokens": usage.prompt_tokens, "completion_tokens": usage.completion_tokens,
-                   "total_tokens": usage.total_tokens} if usage else None)
-        return turn, counts
-    except Exception:
-        # Never echo prompts, imported fields, tokens, URLs, or SDK errors.
-        raise AIProviderError("The assistant provider could not complete this step.") from None
 
 
 def _call(name: str, arguments: dict, step: int) -> dict:
