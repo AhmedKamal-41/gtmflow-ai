@@ -88,11 +88,11 @@ by an emailed code) or continue as a guest, when the server enables those option
 
 ## Key features
 
-- **Outreach assistant:** select an import, describe the leads you want, inspect the shortlist
-  and its tool trace, then explicitly queue up to five drafts. The bounded agent has search,
-  inspection and proposal tools; approvals and delivery stay with the user. Demo mode is a
-  labeled deterministic simulation. OpenAI tool calling is an opt-in provider, verified with
-  mocked HTTP responses so far. [Setup and verification](docs/engineering-log/lead-assistant-handoff.md).
+- **Outreach assistant.** Select an import, set **Maximum leads** to three, and ask
+  “Find Hot healthcare leads.” LangGraph tracks which companies the assistant found and inspected.
+  LangChain gives the OpenAI planner the tools available at each step. The shortlist shows
+  the evidence for each company, and you choose which leads to draft for. You can try the same
+  workflow with the default deterministic planner. [Backend setup](backend/README.md#lead-selection-assistant).
 - **CSV import with validation:** bounded and streamed; bad rows are reported, and unknown columns
   are kept on each lead for scoring.
 - **Explainable scoring:** a 100-point priority score with the breakdown and matched signals, plus a
@@ -443,6 +443,7 @@ Backend:
 | Validation | Pydantic 2.13, pydantic-settings | Request and response schemas, typed configuration |
 | Database driver | psycopg 3 | PostgreSQL access |
 | HTTP client | httpx | Slack webhooks, OpenAI-compatible inference |
+| AI workflow | LangGraph and LangChain | Lead selection, OpenAI tool calls and structured drafting |
 | Server | Uvicorn | ASGI server |
 | Dependencies | `requirements-lock.txt` | Hash-locked install (`--require-hashes`) |
 

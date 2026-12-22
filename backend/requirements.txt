@@ -8,4 +8,8 @@ pytest
 httpx
 python-multipart
 openai>=1.0
+langchain>=1,<2
+langchain-openai>=1,<2
+langgraph>=1,<2
+langsmith>=0.4,<1
 alembic>=1.13,<2.0

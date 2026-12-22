@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any
 
-from app.ai.json_parser import parse_json_strict
+import httpx
+
+from app.ai.json_parser import AIOutputTruncated, parse_json_strict
 from app.ai.prompts import JSON_SYSTEM_MESSAGE, build_outreach_prompt, build_summary_prompt
 from app.core.config import settings
+
+
+if TYPE_CHECKING:
+    from langchain_core.language_models.chat_models import BaseChatModel
 
 
 class AIConfigError(RuntimeError):
@@ -52,13 +60,7 @@ class AIClient(ABC):
 
 
 class OpenAIClient(AIClient):
-    """Thin wrapper around OpenAI's chat-completions API.
-
-    Construction validates the key BEFORE any network call. Tests verify
-    that an empty key raises AIConfigError without touching OpenAI.
-    The actual network call is lazy-loaded so the openai package only
-    needs to be installed when USE_MOCK_AI=false.
-    """
+    """LangChain chat model for grounded generation and read-only tool selection."""
 
     name = "openai"
 
@@ -72,41 +74,66 @@ class OpenAIClient(AIClient):
         self._model = model
         self.model_revision = model
 
-    def _call(self, prompt: str) -> str:
-        try:
-            from openai import OpenAI  # type: ignore[import-not-found]
-        except ImportError as e:
-            raise AIConfigError(
-                "Real OpenAI mode requires the `openai` package. "
-                "Install it (`pip install openai`) or set USE_MOCK_AI=true."
-            ) from e
+    @contextmanager
+    def _chat_model(self, *, raw_arguments: list[str] | None = None, **options: Any) -> Iterator[BaseChatModel]:
+        from langchain.chat_models import init_chat_model
+        from langsmith import tracing_context
+
         self.last_usage = None
-        try:
-            client = OpenAI(api_key=self._api_key)
-            response = client.chat.completions.create(
-                model=self._model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": JSON_SYSTEM_MESSAGE,
-                    },
-                    {"role": "user", "content": prompt},
-                ],
-                response_format={"type": "json_object"},
+
+        def record_reply(response: httpx.Response) -> None:
+            if not response.is_success:
+                return
+            # Capture only wire-level usage and argument strings. LangChain
+            # normalizes JSON whitespace and can infer a missing total_tokens.
+            # Our size limit and billing audit both need the provider's values.
+            response.read()
+            try:
+                data = response.json()
+                usage = data.get("usage")
+                if isinstance(usage, dict):
+                    self.last_usage = {
+                        "prompt_tokens": usage.get("prompt_tokens"),
+                        "completion_tokens": usage.get("completion_tokens"),
+                        "total_tokens": usage.get("total_tokens"),
+                        "response_model": data.get("model"),
+                    }
+                if raw_arguments is not None:
+                    calls = data["choices"][0]["message"].get("tool_calls") or []
+                    raw_arguments.extend(call["function"]["arguments"] for call in calls)
+            except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+                # Leave malformed response handling to the SDK/model adapter.
+                return
+
+        # Imported lead data belongs only in the configured model request.
+        with tracing_context(enabled=False), httpx.Client(event_hooks={"response": [record_reply]}) as transport:
+            yield init_chat_model(
+                self._model, model_provider="openai", api_key=self._api_key,
+                http_client=transport, use_responses_api=False, cache=False, **options,
             )
-        except Exception as e:  # noqa: BLE001 -- sanitized, see AIProviderError
-            raise AIProviderError(
-                f"AI provider request failed ({type(e).__name__})."
-            ) from None
-        usage = getattr(response, "usage", None)
-        if usage is not None:
-            self.last_usage = {
-                "prompt_tokens": getattr(usage, "prompt_tokens", None),
-                "completion_tokens": getattr(usage, "completion_tokens", None),
-                "total_tokens": getattr(usage, "total_tokens", None),
-                "response_model": getattr(response, "model", None),
-            }
-        return response.choices[0].message.content or ""
+
+    def _call(self, prompt: str) -> str:
+        from openai import LengthFinishReasonError
+
+        try:
+            with self._chat_model() as model:
+                reply = model.bind(response_format={"type": "json_object"}).invoke([
+                    ("system", JSON_SYSTEM_MESSAGE), ("human", prompt),
+                ])
+            reason = reply.response_metadata.get("finish_reason")
+            if reason == "length":
+                raise AIOutputTruncated("The model reached its output limit; the draft was discarded.")
+            if reason != "stop" or reply.additional_kwargs.get("refusal") or not isinstance(reply.content, str):
+                raise ValueError("Incomplete generation")
+            return reply.content
+        except LengthFinishReasonError:
+            # The SDK's structured response parser can reject the reply before
+            # LangChain returns an AIMessage. Usage was captured on receipt.
+            raise AIOutputTruncated("The model reached its output limit; the draft was discarded.") from None
+        except AIOutputTruncated:
+            raise
+        except Exception as e:  # noqa: BLE001 -- sanitize errors from model initialization and invocation
+            raise AIProviderError(f"AI provider request failed ({type(e).__name__}).") from None
 
     def generate_company_summary(self, ctx: dict[str, Any]) -> dict[str, Any]:
         return parse_json_strict(self._call(build_summary_prompt(ctx)))
@@ -115,10 +142,23 @@ class OpenAIClient(AIClient):
         return parse_json_strict(self._call(build_outreach_prompt(ctx)))
 
     def choose_tools(self, messages: list[dict], tools: list[dict]) -> dict:
-        from app.ai.tool_calling import openai_tool_turn
-
-        turn, self.last_usage = openai_tool_turn(self._api_key, self._model, messages, tools)
-        return turn
+        raw_arguments: list[str] = []
+        try:
+            with self._chat_model(raw_arguments=raw_arguments, base_url="https://api.openai.com/v1", timeout=15.0,
+                                  max_retries=0, max_completion_tokens=800) as model:
+                planner = model.bind_tools(tools, tool_choice="required", parallel_tool_calls=False)
+                reply = planner.invoke(messages)
+            if reply.response_metadata.get("finish_reason") not in ("stop", "tool_calls") or reply.invalid_tool_calls:
+                raise ValueError("Incomplete or malformed tool response")
+            # Only tool requests cross this boundary. The service validates names,
+            # arguments and observed IDs before it can execute any of them.
+            return {"role": "assistant", "content": None, "tool_calls": [
+                {"id": call["id"], "type": "function", "function": {
+                    "name": call["name"], "arguments": arguments,
+                }} for call, arguments in zip(reply.tool_calls, raw_arguments, strict=True)
+            ]}
+        except Exception:
+            raise AIProviderError("The assistant provider could not complete this step.") from None
 
 
 REAL_PROVIDERS = ("openai", "qwen3-4b-lora-v1")

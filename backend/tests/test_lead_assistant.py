@@ -1,7 +1,6 @@
 """Bounded tool use, authorization and explicit draft preparation. No network."""
 import hashlib
 import json
-from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
@@ -47,7 +46,7 @@ def scripted(monkeypatch, turns):
     class Planner:
         name = "openai"
         model_revision = "test-tool-model"
-        last_usage = {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+        last_usage = None
         calls = 0
 
         def choose_tools(self, messages, tools):
@@ -55,6 +54,7 @@ def scripted(monkeypatch, turns):
             value = turns(self.calls, messages) if callable(turns) else turns[self.calls - 1]
             if isinstance(value, Exception):
                 raise value
+            self.last_usage = {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
             return value
 
     planner = Planner()
@@ -82,6 +82,78 @@ def test_mock_plan_uses_three_tools_and_records_actor_without_writing_drafts(cli
     assert event.event_data["actor_user_id"]
     assert event.event_data["request_sha256"] == hashlib.sha256(b"Find Hot healthcare leads").hexdigest()
     assert "Find Hot healthcare leads" not in json.dumps(event.event_data)
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_graph_offers_only_evidence_supported_tools_and_links_each_reply(client, monkeypatch, matches):
+    batch, leads = setup_leads(client)
+    selected = [leads["Northbridge Clinics"]] if matches else []
+    turns = [call("search_leads", {"query": "Northbridge" if matches else "no-such-company",
+                                  "industry": None, "priority": None}, identity="search")]
+    if matches:
+        turns.append(call("inspect_leads", {"lead_ids": selected}, identity="inspect"))
+    turns.append(call("propose_leads", {"lead_ids": selected}, identity="finish"))
+    planner = scripted(monkeypatch, turns)
+    choose = planner.choose_tools
+    offered = []
+
+    def capture(messages, tools):
+        offered.append([tool["function"]["name"] for tool in tools])
+        for request, reply in zip(messages[2::2], messages[3::2], strict=True):
+            [tool_call] = request["tool_calls"]
+            assert reply["role"] == "tool" and reply["tool_call_id"] == tool_call["id"]
+            assert json.loads(reply["content"])["tool"] == tool_call["function"]["name"]
+            assert request["content"] is None
+        turn = choose(messages, tools)
+        return {**turn, "content": "unverified provider prose"}
+
+    monkeypatch.setattr(planner, "choose_tools", capture)
+    body = plan(client, batch).json()
+    expected = [["search_leads"]]
+    if matches:
+        expected += [["search_leads", "inspect_leads"], ["search_leads", "inspect_leads", "propose_leads"]]
+    else:
+        expected += [["search_leads", "propose_leads"]]
+    assert offered == expected
+    assert body["status"] == ("proposed" if matches else "no_matches")
+    assert [row["id"] for row in body["leads"]] == selected
+    assert planner.calls == len(expected)
+    assert body["usage"]["total_tokens"] == 12 * len(expected)
+    assert "unverified provider prose" not in json.dumps(body)
+
+
+def test_refined_search_preserves_inspected_evidence_across_rounds(client, monkeypatch):
+    batch, leads = setup_leads(client)
+    first = leads["Northbridge Clinics"]
+    second = leads["Cascade Modular"]
+    scripted(monkeypatch, [
+        call("search_leads", {"query": "Northbridge", "industry": None, "priority": None}),
+        call("inspect_leads", {"lead_ids": [first]}),
+        call("search_leads", {"query": "Cascade", "industry": None, "priority": None}),
+        call("inspect_leads", {"lead_ids": [second]}),
+        call("propose_leads", {"lead_ids": [second, first]}),
+    ])
+    body = plan(client, batch, request="Inspect both sectors", max_leads=2).json()
+    assert body["status"] == "proposed"
+    assert [row["id"] for row in body["leads"]] == [second, first]
+    assert all(row["evidence"] and row["unknowns"] for row in body["leads"])
+
+
+def test_late_provider_response_is_counted_but_never_reaches_tools(client, monkeypatch):
+    batch, _ = setup_leads(client)
+    now = 100.0
+    monkeypatch.setattr(lead_assistant, "monotonic", lambda: now)
+
+    def late_call(step, messages):
+        nonlocal now
+        now += lead_assistant.TIME_LIMIT_SECONDS + 1
+        return call("search_leads", {"query": None, "industry": None, "priority": None})
+
+    planner = scripted(monkeypatch, late_call)
+    body = plan(client, batch).json()
+    assert planner.calls == 1 and body["usage"]["total_tokens"] == 12
+    assert body["status"] == "stopped" and body["leads"] == []
+    assert [(step["tool"], step["status"]) for step in body["steps"]] == [("planner", "refused")]
 
 
 def test_existing_drafts_and_blocked_leads_are_excluded(client, db_session):
@@ -122,7 +194,7 @@ def test_invented_privileged_tools_are_refused_and_never_executed(client, db_ses
         assert _count(db_session, model) == 0
 
 
-@pytest.mark.parametrize("violation", ["cross_batch", "uninspected", "duplicate", "over_limit"])
+@pytest.mark.parametrize("violation", ["cross_batch", "uninspected", "empty_inspection", "duplicate", "over_limit"])
 def test_proposal_must_be_observed_inspected_distinct_and_within_the_requested_limit(client, monkeypatch, violation):
     batch, leads = setup_leads(client)
     _, other = setup_leads(client)
@@ -132,6 +204,8 @@ def test_proposal_must_be_observed_inspected_distinct_and_within_the_requested_l
         turns += [call("inspect_leads", {"lead_ids": [other["Northbridge Clinics"]]})]
     elif violation == "uninspected":
         turns += [call("propose_leads", {"lead_ids": ids[:1]})]
+    elif violation == "empty_inspection":
+        turns += [call("inspect_leads", {"lead_ids": []})]
     elif violation == "duplicate":
         turns += [call("inspect_leads", {"lead_ids": [ids[0], ids[0]]})]
     else:
@@ -175,6 +249,25 @@ def test_provider_failure_is_sanitized_without_retry(client, monkeypatch):
     body = plan(client, batch).json()
     assert body["status"] == "stopped" and planner.calls == 1
     assert "SECRET" not in json.dumps(body)
+
+
+@pytest.mark.parametrize("reported", [None, {"total_tokens": 8}])
+def test_failed_turn_audits_only_its_own_reported_tokens(client, monkeypatch, reported):
+    batch, _ = setup_leads(client)
+    planner = scripted(monkeypatch, [call("search_leads", {"query": None, "industry": None, "priority": None})])
+    choose = planner.choose_tools
+
+    def choose_then_fail(messages, tools):
+        if not planner.calls:
+            return choose(messages, tools)
+        if reported:
+            planner.last_usage = reported
+        raise AIProviderError("Unusable reply")
+
+    monkeypatch.setattr(planner, "choose_tools", choose_then_fail)
+    body = plan(client, batch).json()
+    assert body["status"] == "stopped"
+    assert body["usage"]["total_tokens"] == 12 + (8 if reported else 0)
 
 
 def test_unauthorized_viewer_and_missing_csrf_are_refused(client, anon_client, app_client, db_session_factory):
@@ -261,53 +354,39 @@ def test_job_rechecks_blocked_status_and_requires_exact_import_selection(client,
     assert _count(db_session, AIOutput) == 0
 
 
-def test_native_openai_tool_request_uses_existing_sdk_and_bounded_settings(monkeypatch):
-    import openai
+def test_langchain_tool_request_uses_bounded_settings(monkeypatch):
+    import httpx
 
-    captured = {}
+    def transport(_, request):
+        assert str(request.url) == "https://api.openai.com/v1/chat/completions"
+        assert request.extensions["timeout"]["read"] == 15.0
+        # OpenAI reports this header even when retries are explicitly disabled.
+        assert request.headers["x-stainless-retry-count"] == "0"
+        body = json.loads(request.content)
+        assert body["model"] == "test-model"
+        assert body["parallel_tool_calls"] is False and body["max_completion_tokens"] == 800
+        assert body["tool_choice"] == "required"
+        assert body["tools"] == lead_assistant.TOOLS
+        tool = call("propose_leads", {"lead_ids": []})
+        return httpx.Response(200, json={"id": "test-completion", "object": "chat.completion",
+            "created": 1, "model": "test-model", "choices": [{"index": 0, "message": tool,
+            "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}})
 
-    class SDK:
-        def __init__(self, **kwargs):
-            captured.update(kwargs)
-            self.chat = SimpleNamespace(completions=self)
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_):
-            pass
-
-        def create(self, **kwargs):
-            captured["request"] = kwargs
-            function = SimpleNamespace(name="propose_leads", arguments='{"lead_ids":[]}')
-            message = SimpleNamespace(tool_calls=[SimpleNamespace(id="call-1", function=function)])
-            return SimpleNamespace(choices=[SimpleNamespace(finish_reason="tool_calls", message=message)],
-                                   usage=SimpleNamespace(prompt_tokens=20, completion_tokens=5, total_tokens=25))
-
-    monkeypatch.setattr(openai, "OpenAI", SDK)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", transport)
     client = OpenAIClient("test-only", model="test-model")
     turn = client.choose_tools([{"role": "user", "content": "Find leads"}], lead_assistant.TOOLS)
-    assert captured["timeout"] == 15 and captured["max_retries"] == 0
-    assert captured["base_url"] == "https://api.openai.com/v1"
-    request = captured["request"]
-    assert request["parallel_tool_calls"] is False and request["max_completion_tokens"] == 800
-    assert {tool["function"]["name"] for tool in request["tools"]} == {
-        "search_leads", "inspect_leads", "propose_leads"}
-    assert all(tool["function"]["strict"] for tool in request["tools"])
     assert turn["tool_calls"][0]["function"]["name"] == "propose_leads"
     assert client.last_usage["total_tokens"] == 25
 
 
 def test_real_sdk_round_trip_uses_tool_results_and_ignores_freeform_claims(client, monkeypatch):
     import httpx
-    import openai
 
     batch, leads = setup_leads(client)
     selected = leads["Northbridge Clinics"]
     requests = []
-    sdk = openai.OpenAI
 
-    def transport(request):
+    def transport(_, request):
         payload = json.loads(request.content)
         requests.append(payload)
         step = len(requests)
@@ -326,8 +405,7 @@ def test_real_sdk_round_trip_uses_tool_results_and_ignores_freeform_claims(clien
             "created": 1, "model": "test-model", "choices": [{"index": 0, "message": tool,
             "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}})
 
-    monkeypatch.setattr(openai, "OpenAI", lambda **kw: sdk(**kw,
-                        http_client=httpx.Client(transport=httpx.MockTransport(transport))))
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", transport)
     monkeypatch.setattr(lead_assistant, "get_agent_client", lambda: OpenAIClient("test-only", model="test-model"))
     body = plan(client, batch).json()
     assert body["status"] == "proposed" and len(requests) == 3
