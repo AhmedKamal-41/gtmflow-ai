@@ -423,7 +423,7 @@ def test_provider_failure_never_exposes_the_key(client, db_session, monkeypatch)
     response = client.post(f"/api/leads/{lead['id']}/generate-outreach")
     assert response.status_code == 502
     assert secret not in response.text
-    assert "AI provider request failed (AuthenticationError)" in response.json()["detail"]
+    assert response.json()["detail"] == "AI provider request failed (OpenAIAuthenticationError). No output was saved."
     assert count(db_session, AIOutput) == 0
 
 
