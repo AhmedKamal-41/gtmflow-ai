@@ -17,6 +17,11 @@ uses a labeled demo generator, so the whole workflow still runs.
 FastAPI backend · PostgreSQL with Alembic · database-backed job worker · Next.js 15 frontend ·
 PyTorch + PEFT for the model work · Slack incoming webhooks.
 
+**Market coverage** — An optional [PySpark and Parquet workflow](docs/engineering-log/pdl-analytics.md)
+analyzed 32.3 million company records and identified 961,885 eligible US companies across healthcare
+and real estate. Three local Spark runs matched the Python reference in all 104 segment and region
+groups. The median analysis took 29.65 seconds after one-time staging.
+
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.141-009688?logo=fastapi&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)

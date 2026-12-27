@@ -1,0 +1,6 @@
+# Isolated optional batch job on Python 3.12 and Java 17/21.
+pyspark==4.0.1
+pyarrow==27.0.0
+orjson==3.13.0
+isal==1.9.1
+psutil==7.2.2
