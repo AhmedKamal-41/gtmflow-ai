@@ -1,0 +1,48 @@
+{
+  "median_spark_seconds": 29.653,
+  "python_gzip": {
+    "elapsed_seconds": 340.686,
+    "peak_rss_bytes": 258105344,
+    "rows_per_second": 94898
+  },
+  "region_segment_groups": 104,
+  "snapshot": {
+    "elapsed_seconds": 177.981,
+    "files": 72,
+    "json_errors": 0,
+    "lines_read": 32330231,
+    "mapping_version": "pdl-alias-v1",
+    "parquet_bytes": 1402867661,
+    "peak_rss_bytes": 153206784,
+    "records_parsed": 32330231,
+    "rows_per_second": 181650,
+    "rows_too_large": 0,
+    "source_bytes": 2378824357,
+    "source_sha256": "2d529f107b1b592d942c01dfbf696061fc33e646fcbfe92db547ae930706cfc2"
+  },
+  "spark_local_4_parquet": [
+    {
+      "elapsed_seconds": 30.145,
+      "peak_rss_bytes": 1679228928,
+      "rows_per_second": 1072496
+    },
+    {
+      "elapsed_seconds": 29.653,
+      "peak_rss_bytes": 1889329152,
+      "rows_per_second": 1090284
+    },
+    {
+      "elapsed_seconds": 27.44,
+      "peak_rss_bytes": 1639649280,
+      "rows_per_second": 1178211
+    }
+  ],
+  "verified": {
+    "membership_sha256": "27ea4f2a4eee20d474de18c37ca8a92ec579b24631aa73daaf3cea2aebfe54ec",
+    "segments": {
+      "healthcare": 696880,
+      "real_estate": 265005
+    },
+    "unique_companies": 961885
+  }
+}
