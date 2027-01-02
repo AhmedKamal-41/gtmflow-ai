@@ -15,6 +15,7 @@ from app.schemas.integration_push import (
     DeliveryResolution,
     IntegrationPushRead,
     PushRequest,
+    PushPreview,
 )
 from app.schemas.pagination import Page
 from app.services.integration_push import (
@@ -28,7 +29,8 @@ from app.services.integration_push import (
     current_hot_lead_ids,
     current_ranking,
     deliver_lead_to_slack,
-    lead_has_successful_slack_push,
+    preview_slack,
+    PreviewError,
     resolve_unknown_delivery,
 )
 from app.core.actor import actor_label
@@ -66,6 +68,22 @@ def _require_complete_batch(lead: Lead) -> None:
         )
 
 
+@router.get("/api/leads/{lead_id}/push-preview", response_model=PushPreview)
+def get_push_preview(lead_id: UUID, session: Session = Depends(get_session)) -> dict:
+    lead = session.get(Lead, lead_id)
+    if lead is None:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    _require_complete_batch(lead)
+    try:
+        return preview_slack(session, lead)
+    except (DeliveryInProgressError, DeliveryOutcomeUnknownError) as error:
+        raise HTTPException(status_code=409, detail={
+            "message": str(error), "push_id": str(error.push.id), "status": error.push.status,
+        }) from None
+    except (BlockedLeadError, IncompleteImportError, DeliveryNotApprovedError, PreviewError) as error:
+        raise HTTPException(status_code=409, detail=str(error)) from None
+
+
 @router.post(
     "/api/leads/{lead_id}/push",
     response_model=IntegrationPushRead,
@@ -100,7 +118,9 @@ def push_one_lead(
 
     try:
         result = deliver_lead_to_slack(session, lead, redeliver=request.redeliver, actor="api:lead-push",
-                                       ranking=ranking)
+                                       ranking=ranking, preview_hash=request.preview_hash)
+    except PreviewError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from None
     except (DeliveryInProgressError, DeliveryOutcomeUnknownError) as e:
         session.commit()
         raise HTTPException(status_code=409, detail={
@@ -194,21 +214,14 @@ def push_batch_hot_leads(
     results: list[BatchPushResult] = []
 
     for lead in hot_leads:
-        if not request.force and lead_has_successful_slack_push(session, lead.id):
-            skipped += 1
-            results.append(
-                BatchPushResult(
-                    lead_id=lead.id,
-                    company_name=lead.company_name,
-                    status="skipped",
-                    reason="already pushed (use force=true to re-push)",
-                )
-            )
-            continue
-
         try:
             result = deliver_lead_to_slack(session, lead, redeliver=request.force, actor="api:batch-push")
             push = result.push
+        except PreviewError as error:
+            blocked += 1
+            results.append(BatchPushResult(lead_id=lead.id, company_name=lead.company_name,
+                                           status="blocked", reason=str(error)))
+            continue
         except (DeliveryInProgressError, DeliveryOutcomeUnknownError) as e:
             uncertain += 1
             results.append(
@@ -263,7 +276,7 @@ def push_batch_hot_leads(
                     company_name=lead.company_name,
                     status="skipped",
                     push_id=push.id,
-                    reason="this approved draft was already delivered",
+                    reason="this approved draft was already pushed",
                 )
             )
             continue

@@ -13,12 +13,14 @@ vi.mock("@/components/AIStatusProvider", () => ({
 vi.mock("@/lib/api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
   return { ...actual, getAssistantStatus: vi.fn(), getBatches: vi.fn(), planOutreach: vi.fn(),
-    createBatchJob: vi.fn(), getJob: vi.fn(), cancelJob: vi.fn() };
+    createBatchJob: vi.fn(), getJob: vi.fn(), cancelJob: vi.fn(), getDraftEligibility: vi.fn() };
 });
 const api = await import("@/lib/api");
 
 const proposal: AssistantResult = {
   run_id: "r1", batch_id: "b1", mode: "mock", model: "mock-lead-assistant-v1", status: "proposed",
+  matched_filters: { priority: "Hot", industry: null, location: null, company_name: null, max_leads: 5 },
+  eligible_count: 3, matched_count: 1,
   message: "Selected 1 leads. Review them before preparing drafts.", duration_ms: 5, usage: {},
   leads: [{ id: "l1", company_name: "Example Clinic", industry: "Healthcare", location: "Boston",
     score: 90, priority: "Hot", evidence: ["Industry: Healthcare"], unknowns: ["Buying intent"] }],
@@ -35,11 +37,13 @@ function job(status: Job["status"] = "queued"): Job {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  vi.mocked(api.getAssistantStatus).mockResolvedValue({ mode: "mock", configured: true, can_run: true, max_leads: 5, max_steps: 6 });
+  vi.mocked(api.getAssistantStatus).mockResolvedValue({ mode: "mock", model: "Rules", fallback_enabled: false, configured: true, can_run: true, max_leads: 5, max_steps: 6 });
   vi.mocked(api.getBatches).mockResolvedValue({ items: [
     { id: "b1", name: "Clinic import", total_leads: 5, processed_leads: 5, status: "scored", source: "csv", created_at: "", updated_at: "" },
     { id: "b2", name: "Other import", total_leads: 3, processed_leads: 3, status: "scored", source: "csv", created_at: "", updated_at: "" },
   ], total: 2, offset: 0, limit: 50, has_more: false });
+  vi.mocked(api.getDraftEligibility).mockResolvedValue({ total: 1, eligible_count: 1, existing_drafts: 0,
+    blocked: 0, incomplete: false, eligible_ids: ["l1"], existing_ids: [], blocked_ids: [] });
   vi.mocked(api.planOutreach).mockResolvedValue(proposal);
   vi.mocked(api.createBatchJob).mockResolvedValue(job());
   vi.mocked(api.getJob).mockResolvedValue(job("completed"));
@@ -57,17 +61,54 @@ describe("Outreach assistant", () => {
   it("labels the mock honestly and only prepares drafts after explicit confirmation", async () => {
     render(<AssistantPage />);
     await find();
-    expect(screen.getByText(/fixed demonstration, not an AI model/)).toBeInTheDocument();
+    expect(screen.getByText(/searches stored records using rules/)).toBeInTheDocument();
     expect(api.planOutreach).toHaveBeenCalledWith("b1", "Find Hot leads for outreach.", 5);
     expect(screen.getByRole("link", { name: "Example Clinic" })).toHaveAttribute("href", "/leads/l1");
-    expect(screen.getByText(/Unknown: Buying intent/)).toBeInTheDocument();
-    expect(screen.getByText(/Check company facts: Checked stored facts/)).toBeInTheDocument();
+    expect(screen.getByText(/Unknown · Buying intent/)).toBeInTheDocument();
+    expect(screen.getByText(/Check company facts · Checked stored facts/)).toBeInTheDocument();
     expect(api.createBatchJob).not.toHaveBeenCalled();
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Prepare 1 draft" })));
     expect(api.createBatchJob).toHaveBeenCalledExactlyOnceWith("b1", "assistant_outreach", { lead_ids: ["l1"] });
-    expect(screen.getByText(/Waiting for the background worker/)).toBeInTheDocument();
+    expect(screen.getByText(/Waiting to start/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Prepare 1 draft" })).toBeDisabled();
     expect(screen.queryByRole("button", { name: /Approve|Send Slack/i })).not.toBeInTheDocument();
+  });
+
+  it("shows the priority and industry applied together without silently widening the search", async () => {
+    vi.mocked(api.planOutreach).mockResolvedValueOnce({ ...proposal,
+      matched_filters: { ...proposal.matched_filters, industry: "Healthcare" } });
+    render(<AssistantPage />);
+    await screen.findByText("Demo assistant");
+    fireEvent.change(screen.getByLabelText("Import"), { target: { value: "b1" } });
+    fireEvent.change(screen.getByLabelText("Which leads are you looking for?"), { target: { value: "Find Hot healthcare leads." } });
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Find leads" })));
+    expect(api.planOutreach).toHaveBeenCalledWith("b1", "Find Hot healthcare leads.", 5);
+    expect(screen.getByText("Priority · Hot")).toBeInTheDocument();
+    expect(screen.getByText("Industry · Healthcare")).toBeInTheDocument();
+    expect(screen.getByText("3 eligible · 1 matched · 1 shortlisted")).toBeInTheDocument();
+    expect(screen.getByText(/Rules · Fallback off/)).toBeInTheDocument();
+    expect(api.getDraftEligibility).toHaveBeenCalledWith("b1", ["l1"], "assistant_outreach");
+  });
+
+  it("asks for clarification rather than showing results for an unsupported request", async () => {
+    vi.mocked(api.planOutreach).mockResolvedValueOnce({ ...proposal, status: "clarification_required",
+      message: "Please specify one industry.", leads: [] });
+    render(<AssistantPage />);
+    await find();
+    expect(screen.getByRole("alert")).toHaveTextContent("Please specify one industry.");
+    expect(screen.queryByText("Your shortlist")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Prepare/ })).not.toBeInTheDocument();
+    expect(api.getDraftEligibility).not.toHaveBeenCalled();
+  });
+
+  it("prevents queuing a stale proposal if a lead has since acquired a draft", async () => {
+    vi.mocked(api.getDraftEligibility).mockResolvedValueOnce({ total: 1, eligible_count: 0, existing_drafts: 1, blocked: 0,
+      incomplete: false, eligible_ids: [], existing_ids: ["l1"] });
+    render(<AssistantPage />);
+    await find();
+    expect(screen.getByRole("alert")).toHaveTextContent("no longer eligible");
+    expect(screen.getByRole("button", { name: "Prepare 1 draft" })).toBeDisabled();
+    expect(api.createBatchJob).not.toHaveBeenCalled();
   });
 
   it.each(["no_matches", "stopped"] as const)("does not offer drafting when the run is %s", async (status) => {
@@ -118,7 +159,7 @@ describe("Outreach assistant", () => {
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Prepare 1 draft" })));
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Cancel remaining drafts" })));
     expect(api.cancelJob).toHaveBeenCalledWith("j1");
-    expect(screen.getByText(/cancelled · cancellation requested/)).toBeInTheDocument();
+    expect(screen.getByText(/cancelled · 0\/1 processed/)).toBeInTheDocument();
     await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
     expect(api.getJob).not.toHaveBeenCalled();
   });

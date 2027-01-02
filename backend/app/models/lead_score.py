@@ -9,12 +9,13 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import Uuid
 
 from app.core.database import Base
+from app.core.workspace import WorkspaceRecord
 
 if TYPE_CHECKING:
     from app.models.lead import Lead
 
 
-class LeadScore(Base):
+class LeadScore(WorkspaceRecord, Base):
     """Frozen history: the retired v1 priority score (fixed healthcare and
     property-management terms). Nothing writes or reads these rows any more;
     ranking is app/scoring/fit.py against the seller's target customers.

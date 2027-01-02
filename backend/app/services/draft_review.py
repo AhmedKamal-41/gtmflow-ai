@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.hashing import content_hash  # noqa: F401 -- re-exported
@@ -72,6 +72,16 @@ class ReviewError(Exception):
         self.status_code = status_code
         self.detail = detail
         super().__init__(detail)
+
+
+def lock_draft_lead(session: Session, lead_id: UUID) -> Lead | None:
+    """Serialize the short save, revision and review transactions for one lead."""
+    if session.get_bind().dialect.name == "sqlite":
+        # SQLite ignores FOR UPDATE. Reserve a writer without changing the
+        # workflow status or recording a spurious contact edit.
+        session.execute(update(Lead).where(Lead.id == lead_id)
+                        .values(updated_at=Lead.updated_at).execution_options(synchronize_session=False))
+    return session.get(Lead, lead_id, populate_existing=True, with_for_update=True)
 
 
 # ------------------------------------------------------------ queries
@@ -195,8 +205,10 @@ def review_states(session: Session, leads: list[Lead]) -> dict[UUID, ReviewState
         seller = sellers[lead.id]
         if seller is None:
             blockers.append(fit.GAP_DRAFT_NOT_FROM_ACTIVE_PROFILE)
-        elif current_input_hash(lead, OUTREACH, seller, fits.get(lead.id)) != draft.input_hash:
+        elif current_input_hash(lead, OUTREACH, seller, fits.get(lead.id), draft.input_snapshot) != draft.input_hash:
             blockers.append(fit.GAP_DRAFT_INPUTS_CHANGED)
+        if quality_checks.has_placeholder(draft.content):
+            blockers.append(fit.GAP_UNRESOLVED_PLACEHOLDER)
 
         review = reviews.get(draft.id)
         if review is None:
@@ -251,12 +263,14 @@ def output_statuses(session: Session, outputs: list[AIOutput]) -> dict[UUID, str
 # ------------------------------------------------------------ review
 
 def resolve_reviewable_draft(
-    session: Session, lead: Lead, ai_output_id: UUID, displayed_hash: str
+    session: Session, lead: Lead, ai_output_id: UUID, displayed_hash: str, *, decision: str,
 ) -> AIOutput:
     """The exact draft a review targets, or a ReviewError explaining why it
     can't be reviewed: missing (404), another lead's or not an operational
     outreach draft (400), content different from what was displayed (409),
     or superseded by a newer draft (409)."""
+    if lead.status in DISQUALIFIED_STATUSES:
+        raise ReviewError(409, "Outreach is blocked by this lead's contact preference.")
     output = session.get(AIOutput, ai_output_id)
     if output is None:
         raise ReviewError(404, f"AI output {ai_output_id} not found.")
@@ -270,6 +284,12 @@ def resolve_reviewable_draft(
         raise ReviewError(409, "The content you reviewed does not match this draft. Reload and review the draft as it is now.")
     if session.execute(select(AIOutput.id).where(newer_draft_clause(output)).limit(1)).first():
         raise ReviewError(409, "This draft has been superseded by a newer outreach draft for this lead. Refresh and review the latest version.")
+    if decision == DECISION_APPROVED:
+        blockers = review_state(session, lead).delivery_blockers
+        if fit.GAP_UNRESOLVED_PLACEHOLDER in blockers:
+            raise ReviewError(409, fit._GAP_EXPLANATIONS[fit.GAP_UNRESOLVED_PLACEHOLDER])
+        if fit.GAP_DRAFT_INPUTS_CHANGED in blockers or fit.GAP_DRAFT_NOT_FROM_ACTIVE_PROFILE in blockers:
+            raise ReviewError(409, "Lead or seller details changed. Generate and review a new draft before approval.")
     return output
 
 
@@ -344,6 +364,10 @@ def create_revision(
     changed. The corrected content must pass the same versioned schema and
     grounding checks against the parent's recorded input. An identical
     retry returns the revision already made."""
+    if output.output_type == OUTREACH and output.purpose == PURPOSE_OPERATIONAL:
+        lead = lock_draft_lead(session, output.lead_id)
+        if lead is None or lead.status in DISQUALIFIED_STATUSES:
+            raise ReviewError(409, "Outreach is blocked by this lead's contact preference.")
     if content_hash(output.content) != expected_content_hash:
         raise ReviewError(409, "The output changed since you opened it. Reload before editing.")
     if output.output_schema_version != GROUNDED_SCHEMA or not output.input_snapshot:

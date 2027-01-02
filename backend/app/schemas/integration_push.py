@@ -42,6 +42,18 @@ class IntegrationPushRead(IntegrationPushBase):
     replay: bool = False
 
 
+class PushPreview(BaseModel):
+    mode: Literal["mock", "real"]
+    workspace: str
+    channel: str
+    text: str
+    review_url: str | None
+    requires_confirmation: bool
+    approved_output_id: UUID
+    approved_content_hash: str
+    preview_hash: str
+
+
 class PushRequest(BaseModel):
     """Body shape for POST /api/leads/{id}/push and /api/batches/{id}/push-hot.
 
@@ -51,8 +63,9 @@ class PushRequest(BaseModel):
     delivered approved draft again; without it a repeat push is a replay."""
 
     integration_type: str = "slack"
-    force: bool = False
-    redeliver: bool = False
+    force: bool = Field(default=False, strict=True)
+    redeliver: bool = Field(default=False, strict=True)
+    preview_hash: str | None = Field(default=None, max_length=128)
 
 
 class DeliveryResolution(BaseModel):

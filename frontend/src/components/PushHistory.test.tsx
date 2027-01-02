@@ -24,7 +24,7 @@ describe("PushHistory (Phase 11)", () => {
   it("shows the delivery mode and a recorded resolution; delivered rows offer no actions", () => {
     render(<PushHistory pushes={[{ ...base, status: "success", resolution: "confirmed_delivered",
       resolution_note: "seen in #sales" }]} onResolve={vi.fn()} />);
-    expect(screen.getByText(/real webhook · attempt 1/)).toBeInTheDocument();
+    expect(screen.getByText(/Earlier attempt · attempt 1/)).toBeInTheDocument();
     expect(screen.getByText(/Resolved: confirmed delivered \(seen in #sales\)/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "It arrived" })).not.toBeInTheDocument();
   });

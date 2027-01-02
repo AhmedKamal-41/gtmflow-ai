@@ -9,6 +9,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import Uuid
 
 from app.core.database import Base
+from app.core.workspace import WorkspaceRecord
 
 if TYPE_CHECKING:
     from app.models.lead import Lead
@@ -29,7 +30,7 @@ INCOMPLETE_BATCH_STATUSES: frozenset[str] = frozenset(
 )
 
 
-class LeadBatch(Base):
+class LeadBatch(WorkspaceRecord, Base):
     __tablename__ = "lead_batches"
     __table_args__ = (
         # Phase 3 closeout: the actual convergence guarantee for "same

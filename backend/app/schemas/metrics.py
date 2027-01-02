@@ -27,6 +27,23 @@ class DeliveryModeCounts(BaseModel):
     success_rate: float
 
 
+class LeadCounts(BaseModel):
+    """Active leads by current draft state and by explicitly recorded outcomes."""
+
+    drafted: int
+    pending_review: int
+    approved: int
+    rejected: int
+    outdated: int
+    sent: int
+    simulated: int
+    contacted: int
+    replied: int
+    converted: int
+    replied_after_contact: int
+    reply_rate: float
+
+
 class MetricsDashboard(BaseModel):
     """Adoption + ROI dashboard response shape.
 
@@ -36,6 +53,7 @@ class MetricsDashboard(BaseModel):
     dashboard can show audit-friendly and ops-friendly views.
     """
 
+    lead_counts: LeadCounts
     total_leads_uploaded: int
     total_leads_processed: int
     hot_leads: int

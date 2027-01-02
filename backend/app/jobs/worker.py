@@ -8,6 +8,10 @@ and mock Slack unless explicitly configured otherwise. Stopping gracefully
 (SIGINT/SIGTERM) finishes the current item and returns the job to the
 queue; a killed worker's job is taken over by another worker once its lease
 expires (--lease-seconds). Several workers may run at once.
+
+Polling picks only jobs assigned to their creator's private workspace.
+Unassigned pre-migration jobs stay in the archive. Each claim runs with
+the creator's current role, in a new session scoped to that workspace.
 """
 from __future__ import annotations
 
@@ -17,9 +21,12 @@ import signal
 import sys
 import time
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from app.core.database import get_sessionmaker
 from app.jobs.queue import claim_next, new_worker_id
 from app.jobs.runner import run_job
+from app.services.guest_demo import cleanup_expired_guests
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -40,7 +47,19 @@ def main(argv: list[str] | None = None) -> int:
     worker_id = args.worker_id or new_worker_id()
     factory = get_sessionmaker()
     print(json.dumps({"worker": worker_id, "event": "started"}), flush=True)
+    next_cleanup = 0.0
     while not stop["requested"]:
+        if time.monotonic() >= next_cleanup:
+            next_cleanup = time.monotonic() + 300
+            try:
+                with factory() as session:
+                    removed = cleanup_expired_guests(session)
+                    session.commit()
+                if removed:
+                    print(json.dumps({"event": "guest_cleanup", "removed": removed}), flush=True)
+            except SQLAlchemyError as exc:
+                # Retry maintenance on the next interval without stopping jobs.
+                print(json.dumps({"event": "guest_cleanup_failed", "error": type(exc).__name__}), flush=True)
         with factory() as session:
             job = claim_next(session, worker_id, args.lease_seconds)
             job_id = job.id if job else None

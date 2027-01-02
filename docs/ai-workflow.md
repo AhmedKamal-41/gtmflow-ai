@@ -4,6 +4,12 @@ The app uses deterministic **mock AI by default**. `USE_MOCK_AI=true` overrides
 provider selection. Real generation needs explicit configuration; this document
 does not authorize paid calls or model hosting.
 
+## Planning and drafting
+
+The assistant checks requested filters against eligible records before either planner sees them. It asks for clarification when filters conflict or are unsupported. The private hosted planner is an independent opt-in. Guests always use local rules.
+
+Single-lead generation accepts presentation options such as tone and signature. Editing or regenerating creates a new version. Read the [integration guide](integrations.md#model-providers) for provider selection and the availability fallback.
+
 ## Generation and review
 
 1. Build a context of record facts with IDs, provenance, explicit unknowns and
@@ -15,14 +21,14 @@ does not authorize paid calls or model hosting.
    output and provider/prompt/seller provenance. Invalid output is refused.
 5. Apply `runtime-checks-v1` for known unsupported or weak phrasing. These
    patterns do not establish complete factual or writing correctness.
-6. A signed-in operator reviews the exact draft/content hash. Current flags
+6. A signed-in user reviews the exact draft/content hash. Current flags
    require acknowledgement. Edits create revisions needing their own approval.
    Generation and background jobs never approve drafts.
 7. Delivery rechecks draft, record, seller and approval eligibility. Only the
    separately labeled synthetic demo creates demo approvals.
 
 API and job generation reuse these services. Providers share the same approval
-rules. Slack is separate; real email sending is not implemented.
+rules. Slack is separate; outreach email sending is unavailable. Verification and reset emails use opt-in SMTP.
 
 ## Providers
 
@@ -30,7 +36,7 @@ rules. Slack is separate; real email sending is not implemented.
 |---|---|
 | Mock | Complete signed-in workflow verified on synthetic data without external calls. |
 | OpenAI | Implemented, opt-in, paid. Earlier dataset generation used it; Phase 12 makes no calls and needs no key. |
-| `qwen3-4b-lora-v1` | Client checks availability and rejects truncation. Phase 10 verified the pinned model/adapter on one temporary GPU. No persistent host exists. Output provenance records a configured adapter hash; the acceptance run independently checked the loaded files. |
+| `qwen3-4b-lora-v1` | Client checks availability and rejects truncation. Phase 10 verified the pinned model/adapter on one temporary GPU. Current availability depends on the configured model server. Output provenance records a configured adapter hash; the acceptance run independently checked the loaded files. |
 
 ## AI-evaluated model results
 

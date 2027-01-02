@@ -19,6 +19,17 @@ class JobCreate(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
 
 
+class DraftEligibility(BaseModel):
+    total: int
+    eligible_count: int
+    existing_drafts: int
+    blocked: int
+    incomplete: bool
+    eligible_ids: list[UUID] | None = None
+    existing_ids: list[UUID] | None = None
+    blocked_ids: list[UUID] | None = None
+
+
 class JobRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -42,6 +53,13 @@ class JobRead(BaseModel):
     finished_at: datetime | None
     # Set on POST responses: True when an identical active job was returned.
     deduplicated: bool = False
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def drafts_created(self) -> int | None:
+        if self.job_type in ("generate_outreach", "selected_outreach", "assistant_outreach"):
+            return (self.counts or {}).get("succeeded", 0)
+        return None
 
     @computed_field  # type: ignore[prop-decorator]
     @property

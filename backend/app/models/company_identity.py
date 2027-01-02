@@ -9,13 +9,14 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import Uuid
 
 from app.core.database import Base
+from app.core.workspace import WorkspaceRecord
 
 if TYPE_CHECKING:
     from app.models.lead import Lead
     from app.models.source_snapshot import SourceSnapshot
 
 
-class CompanyIdentity(Base):
+class CompanyIdentity(WorkspaceRecord, Base):
     """A canonical company, resolved (Phase 3+) from one or more Lead rows.
 
     Deliberately weak identity guarantees, by design, not by omission:

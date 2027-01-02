@@ -340,3 +340,28 @@ def test_high_fit_score_never_appears_in_eligibility_computation():
 
     sig = inspect.signature(fit.compute_eligibility)
     assert list(sig.parameters) == ["lead"]
+
+
+def test_strongest_match_uses_earned_points_and_only_missing_configured_fields():
+    # The role contributes 15 compared with 12.5 for the partly overlapping size.
+    lead = _lead(industry="Retail", company_size="20-60", contact_title="Practice Manager")
+    result = fit.compute_fit(lead, _profile(**ALL))
+    why = fit.ranking_explanation(result.criteria_as_dicts(), result.band)
+    assert why == {"strongest_match": "Contact role matches Practice Manager",
+                   "missing_fields": ["Location", "Notes or description"]}
+    result = fit.compute_fit(lead, _profile(company_sizes=ALL["company_sizes"]))
+    assert fit.ranking_explanation(result.criteria_as_dicts(), result.band) == {
+        "strongest_match": "Company size partly overlaps 11–50 employees",
+        "missing_fields": [],
+    }
+
+
+def test_match_summary_never_repeats_source_notes_or_stale_evidence():
+    lead = _lead(cleaned_data={"notes": "Sensitive draft about scheduling."})
+    result = fit.compute_fit(lead, _profile(keywords=["scheduling"]))
+    assert fit.ranking_explanation(result.criteria_as_dicts(), result.band) == {
+        "strongest_match": "Notes or description mention “scheduling”", "missing_fields": [],
+    }
+    assert fit.ranking_explanation(result.criteria_as_dicts(), None) == {
+        "strongest_match": None, "missing_fields": [],
+    }

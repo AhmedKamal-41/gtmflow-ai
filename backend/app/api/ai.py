@@ -9,11 +9,12 @@ from sqlalchemy.orm import Session
 from app.core.database import get_session
 from app.models import AIOutput, Lead
 from app.models.ai_output import PURPOSE_ANNOTATION, PURPOSE_OPERATIONAL
-from app.schemas.ai_output import AIOutputRead, AIOutputRevisionCreate
+from app.schemas.ai_output import AIOutputRead, AIOutputRevisionCreate, OutreachGenerationOptions
 from app.schemas.pagination import Page
 from app.ai.client import AIConfigError, AIProviderError
 from app.services.ai_generation import (
     GenerationOutputInvalid,
+    OutreachBlocked,
     SellerProfileRequired,
     generate_outreach_for_lead,
     generate_summary_for_lead,
@@ -25,13 +26,13 @@ from app.services.pagination import pagination_params, paginate
 router = APIRouter(prefix="/api/leads", tags=["ai"])
 
 
-def _generate_or_raise(session: Session, lead: Lead, output_type: str, generate) -> AIOutput:
+def _generate_or_raise(session: Session, lead: Lead, output_type: str, generate, **kwargs) -> AIOutput:
     """Map generation failures to clear responses. None of them saves an
     AIOutput; a validation failure records only its reason codes."""
     lead_id = lead.id
     try:
-        return generate(session, lead)
-    except SellerProfileRequired as error:
+        return generate(session, lead, **kwargs)
+    except (SellerProfileRequired, OutreachBlocked) as error:
         session.rollback()
         raise HTTPException(status_code=409, detail=str(error)) from None
     except AIConfigError as error:
@@ -75,12 +76,13 @@ def post_generate_summary(
 )
 def post_generate_outreach(
     lead_id: UUID,
+    payload: OutreachGenerationOptions | None = None,
     session: Session = Depends(get_session),
 ) -> AIOutput:
     lead = session.get(Lead, lead_id)
     if lead is None:
         raise HTTPException(status_code=404, detail="Lead not found")
-    output = _generate_or_raise(session, lead, "outreach_email", generate_outreach_for_lead)
+    output = _generate_or_raise(session, lead, "outreach_email", generate_outreach_for_lead, options=payload)
     session.commit()
     session.refresh(output)
     return output

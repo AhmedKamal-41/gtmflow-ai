@@ -1,86 +1,89 @@
-# Deployment plan
+# Release and operations guide
 
-**Status: not deployed.** This is a plan, and no host has run it yet. The verified local procedure is in the [Phase 12 handoff](engineering-log/phase12-release-handoff.md#6-exact-startup-commands-local-mock-mode). Prices were checked on 2026-10-02 and are estimates; confirm them on each provider's pricing page before you sign up.
+[Live demo](https://gtmflow-ai-production.up.railway.app) · [Local setup](../README.md#local-setup) · [Configuration](../backend/.env.example) · [Data migration](workspace-migration.md)
 
-There are two separate goals:
+## Production topology
 
-- **A. Mock portfolio demo:** the full app with mock AI and mock Slack. No model server and no paid API calls.
-- **B. Real fine-tuned model:** the same app, plus a GPU inference server for `qwen3-4b-lora-v1`.
+Use HTTPS at the web edge and keep PostgreSQL, the worker and preferably the API on a private network. Deploy one compatible application revision across the frontend, API and worker.
 
-Do A first. B is an independent, paid decision.
-
-## A. Mock portfolio demo
-
-### Services
-
-Every service runs from this repository, and all four are required.
-
-| Service | Root | Command | Notes |
-|---|---|---|---|
-| API | `backend/` | `uvicorn app.main:app --host 0.0.0.0 --port $PORT` | From the `Procfile`. Python 3.12, installed with `pip install --require-hashes -r requirements-lock.txt` |
-| Worker | `backend/` | `python -m app.jobs.worker` | Without it, background jobs stay queued |
-| Frontend | `frontend/` | `npm ci && npm run build`, then `npm run start` | Node 24. Proxies `/api` to the API, so the browser sees one origin |
-| PostgreSQL | managed | — | Version 16 is the tested one. Enable automated backups |
-
-### Recommended host: Render
-
-| Item | Plan | Estimated monthly cost |
+| Process | Working directory | Build or start command |
 |---|---|---|
-| API web service | Starter | $7 |
-| Background worker | Starter | $7 |
-| Frontend web service | Starter | $7 |
-| PostgreSQL | Basic-256mb | $6 |
-| **Total** | | **≈ $27** |
+| API and worker dependencies | `backend/` | `python -m pip install --require-hashes -r requirements-lock.txt` with Python 3.12 |
+| Schema migration, once per release | `backend/` | `python -m alembic upgrade head`, after rehearsal and backup |
+| API | `backend/` | `uvicorn app.main:app --host 0.0.0.0 --port "$PORT"` |
+| Worker | `backend/` | `python -m app.jobs.worker` |
+| Web build | `frontend/` | `npm ci && npm run build` with Node 24 |
+| Web process | `frontend/` | `npm run start -- --hostname 0.0.0.0 --port "$PORT"` |
 
-Railway is a reasonable alternative. It costs $5 a month plus usage, at about $10 per GB of memory and $20 per vCPU per month, and a small idle app can cost less. The steps below are the same on either host.
+Configure the same `DATABASE_URL` and model settings on the API and worker. Set `ALLOWED_ORIGINS` to exact comma-separated frontend origins, `SESSION_COOKIE_SECURE=true` and `ALLOW_TEST_EMAIL=false`. Configure the trusted proxy and request limits at the edge. The API health endpoint is `/api/health`. Its static response checks reachability only. Confirm database connectivity with an authenticated workspace read and exercise the worker with a synthetic job.
 
-### Configuration
+At frontend **build time**, leave `NEXT_PUBLIC_API_BASE_URL` empty and set `API_PROXY_TARGET` to the API origin reachable from the Next.js server. Rebuild when that target changes. Secrets belong in backend service settings. Keep a record of which commit and build each service runs.
 
-API and worker (store these as host secrets; never commit them):
+## Accounts and optional services
 
-| Variable | Value |
+- Enable `GUEST_ACCESS_ENABLED=true` for sample workspaces. `GUEST_SESSION_HOURS` defaults to 2. Expired guest data is cleaned up by the worker. Private sessions default to 60 idle minutes and 12 hours maximum.
+- Enable `SELF_SIGNUP_ENABLED=true` with working mail for self-registration. `SELF_SIGNUP_ROLE` defaults to operator. Optional `SIGNUP_ALLOWED_EMAIL_DOMAINS` is a comma-separated allowlist. Without registration, provision users via the [account CLI](../backend/README.md#operator-accounts).
+- Configure [account mail, models and Slack](integrations.md) individually. Test them with a controlled private account and approved destinations. Keep production credentials out of disposable checks.
+
+## Isolated verification
+
+Use a clean checkout. The PostgreSQL pytest fixture **drops tables** in `TEST_DATABASE_URL`. Use a new disposable server for the commands below. Keep the test and release databases separate from each other and from any application or backup. Ports 55433, 18000 and 13000 must be free.
+
+```bash
+set -eu
+docker run -d --name gtmflow-release-pg -e POSTGRES_PASSWORD=isolated-test-only \
+  -p 127.0.0.1:55433:5432 postgres:16
+until docker exec gtmflow-release-pg pg_isready -U postgres; do sleep 1; done
+docker exec gtmflow-release-pg createdb -U postgres gtmflow_phase12_test
+docker exec gtmflow-release-pg createdb -U postgres gtmflow_phase12_release
+export USE_MOCK_AI=true AGENT_PROVIDER=mock OPENAI_API_KEY= SLACK_WEBHOOK_URL=
+export SMTP_HOST= LORA_INFERENCE_BASE_URL= LORA_INFERENCE_API_KEY=
+export SESSION_COOKIE_SECURE=false ALLOW_TEST_EMAIL=true
+export NEXT_TELEMETRY_DISABLED=1 NEXT_PUBLIC_API_BASE_URL= API_PROXY_TARGET=http://127.0.0.1:18000
+unset TEST_DATABASE_URL DATABASE_URL
+cd backend
+python3.12 -m venv .venv
+. .venv/bin/activate
+python -m pip install --require-hashes -r requirements-lock.txt
+python -m pytest -q
+TEST_DATABASE_URL=postgresql+psycopg://postgres:isolated-test-only@127.0.0.1:55433/gtmflow_phase12_test python -m pytest -q
+cd ../frontend
+npm ci
+npm test
+npm run typecheck
+npm run build
+cd ../backend
+python scripts/verify_release.py --with-frontend \
+  --database-url postgresql+psycopg://postgres:isolated-test-only@127.0.0.1:55433/gtmflow_phase12_release
+```
+
+The release harness accepts an empty loopback database named `gtmflow_phase12_*`. It starts the built frontend, API and worker with synthetic records and mock integrations. Without a database URL it uses temporary SQLite and skips PostgreSQL migration checks. Recreate the disposable environment before a new gate run. Remove the isolated test container and its anonymous volume after recording the results.
+
+### Browser journeys
+
+With the same terminal and disposable PostgreSQL server, keep port 18025 free for the local test inbox. The browser check launches the built frontend, API and worker. Each private test uses a different synthetic address. The local SMTP receiver accepts only that address. No real integrations are enabled.
+
+```bash
+docker exec gtmflow-release-pg createdb -U postgres gtmflow_phase12_browser
+python -m pip install playwright==1.66.1 aiosmtpd==1.4.6
+python -m playwright install chromium
+python scripts/verify_release.py --browser-only \
+  --database-url postgresql+psycopg://postgres:isolated-test-only@127.0.0.1:55433/gtmflow_phase12_browser
+```
+
+The checks cover keyboard navigation, retry and expired sessions, guest approval, copy, export, simulated handoffs, reminder tracking, signup and recovery, imports, filters, conflicts between tabs and assistant jobs. The review link test checks the generated HTTPS path, then replays that path against loopback in a fresh mobile session. Run a separate smoke test with the deployed public origin before real delivery.
+
+## Cutover and recovery
+
+1. Rehearse migrations on an isolated restored copy. Follow the [private workspace migration procedure](workspace-migration.md) for archived data, backup comparisons and rollback limits.
+2. Drain or explicitly cancel queued work. Stop traffic and workers before migrating. Record unresolved deliveries. Upgrade once, then check `python -m alembic current` and `python -m alembic check`.
+3. Start the new API, worker and web build. Confirm two accounts cannot see each other's leads. In a guest workspace check review, simulated delivery and reset. Verify registration, password recovery and real integration settings only where enabled. Record any untested paths.
+4. Monitor API failures, queue age, offline providers, email failures and unknown delivery outcomes. If a rollout fails after private writes, preserve the database and repair forward. Reconcile every uncertain handoff before attempting delivery again.
+
+| Symptom | Recovery |
 |---|---|
-| `DATABASE_URL` | The managed database URL (`postgres://` URLs are rewritten to the psycopg driver automatically) |
-| `USE_MOCK_AI`, `AI_PROVIDER`, `LORA_FALLBACK_TO_MOCK` | `false`, `qwen3-4b-lora-v1`, `true`: the app prefers the fine-tuned model and uses the labeled demo generator until a model server is connected (plan B). Or `USE_MOCK_AI=true` for the demo generator only |
-| `OPENAI_API_KEY`, `SLACK_WEBHOOK_URL`, `LORA_INFERENCE_BASE_URL`, `LORA_INFERENCE_API_KEY` | Empty |
-| `SESSION_COOKIE_SECURE` | `true` |
-| `ALLOWED_ORIGINS` | The exact public HTTPS URL of the frontend, e.g. `https://gtmflow-web.onrender.com` |
-| `GUEST_ACCESS_ENABLED` | `true` for a public showcase. Guests can change data only while the server is mock-only |
-| `SELF_SIGNUP_ENABLED` | `true` to let visitors create accounts (needs the SMTP settings below) |
-| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `EMAIL_FROM` | Any SMTP provider (many have free tiers for low volume). Store the password as a secret |
-
-Frontend (read **at build time**):
-
-| Variable | Value |
-|---|---|
-| `API_PROXY_TARGET` | The API's URL, private if the host supports it |
-| `NEXT_PUBLIC_API_BASE_URL` | Empty, so the browser calls the same-origin `/api` proxy |
-| `NEXT_TELEMETRY_DISABLED` | `1` |
-
-### Release steps
-
-1. Create the database and run migrations once, as a one-off command: `alembic upgrade head`. Never run `alembic stamp head`.
-2. Deploy the API, the worker and the frontend.
-3. Accounts: for a public showcase, set `GUEST_ACCESS_ENABLED=true` (visitors press **Continue as guest**) and optionally `SELF_SIGNUP_ENABLED=true` with SMTP settings, so visitors can create accounts confirmed by an emailed code. Without `SMTP_HOST` no email is sent and sign-up cannot be completed by visitors. Your own operator account comes from a one-off shell: `python -m app.auth_cli create-user <name>` prompts for the password without echoing it.
-4. Smoke test: continue as a guest, **Try with sample data** on Today, generate and approve one draft, push it, and check **Insights**.
-5. Re-run the release harness against a fresh staging database (`backend/scripts/verify_release.py`). It refuses any database that isn't empty.
-
-### Open items before going public
-
-- **Trusted proxy:** configure which proxy IPs may set `X-Forwarded-For`. Login throttling is per peer, so an untrusted setting either lumps everyone into one bucket or lets clients spoof addresses.
-- **Global rate and resource limits** at the edge.
-- **Backups:** confirm automated backups and run one restore drill.
-- **Retention** for old jobs, sessions and login-throttle rows.
-- **Account policy:** decide on MFA and account recovery. Today both are manual, through the CLI.
-
-## B. Hosting the fine-tuned model
-
-The app talks to the adapter through an OpenAI-compatible server (`training/gtmflow_training/serve.py`, verified once in Phase 10). Set `USE_MOCK_AI=false`, `AI_PROVIDER=qwen3-4b-lora-v1`, `LORA_INFERENCE_BASE_URL` and `LORA_INFERENCE_API_KEY` on the API and worker. With `LORA_FALLBACK_TO_MOCK=true` the app keeps working (with the demo generator, clearly labeled) whenever the GPU server is stopped, so an on-demand server is practical.
-
-| Option | Estimated cost | Trade-off |
-|---|---|---|
-| Always-on L4 pod (RunPod Secure Cloud, $0.49/hr) | ≈ $358/month | Simplest; median 22.6 s per request in the Phase 10 test |
-| Serverless L4 (RunPod, $0.69/hr of active time) | Usage-based, ≈ $7/month at 50 drafts/day | Cold starts; needs a serverless container that has not been built |
-| OpenAI (`AI_PROVIDER=openai`) | About $0.0005 per draft (Phase 6) | Not the fine-tuned model |
-
-Before you choose either GPU option, upgrade the training environment's flagged `setuptools`, review the PyTorch wheels ([dependency review](dependency-security.md)), and have a person review a sample of the model's outputs. Its quality is AI-evaluated only.
+| Session expired during an import | Sign back into the same account. Use the original CSV, column mapping, duplicate policy and explicit resume ID. |
+| Job stays queued | Check the worker and its database settings. Queuing a second job will not repair a disconnected worker. |
+| Worker stopped mid-job | Restart a compatible worker. A hard stop leaves a lease for 60 seconds by default. Completed items stay committed. Inspect failed and skipped items separately. |
+| Model request timed out | Inspect provider status and item outcomes before retrying. A provider may have billed the original request. Generation never grants approval. |
+| Slack outcome unknown | Check the actual channel. Record the finding in the delivery history. Changing the draft does not clear an unresolved attempt. |

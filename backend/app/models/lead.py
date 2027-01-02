@@ -4,11 +4,13 @@ import uuid
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import JSON, DateTime, ForeignKey, String, UniqueConstraint
+from sqlalchemy import JSON, DateTime, ForeignKey, String, UniqueConstraint, event
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import Uuid
 
 from app.core.database import Base
+from app.core.contact_identity import BLOCKED, contact_key as make_contact_key
+from app.core.workspace import WorkspaceRecord
 
 if TYPE_CHECKING:
     from app.models.ai_output import AIOutput
@@ -25,12 +27,21 @@ if TYPE_CHECKING:
 # Hard dispositions: a lead with one of these statuses can never receive
 # outreach or reach Slack, whatever its ranking, and no workflow step
 # (ranking, review, generation) may overwrite the status.
-DISQUALIFIED_STATUSES: frozenset[str] = frozenset(
-    {"do_not_contact", "disqualified", "unsubscribed"}
-)
+DISQUALIFIED_STATUSES = BLOCKED
 
 
-class Lead(Base):
+class ContactSuppression(WorkspaceRecord, Base):
+    """Permanent per-workspace contact hold, independent of a particular lead."""
+    __tablename__ = "contact_suppressions"
+    __table_args__ = (UniqueConstraint("workspace_id", "contact_key", name="uq_suppression_workspace_key"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    contact_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class Lead(WorkspaceRecord, Base):
     __tablename__ = "leads"
     __table_args__ = (
         # Idempotent-reimport guarantee (Part D.7): at most one Lead per
@@ -70,6 +81,10 @@ class Lead(Base):
         String(32), default="new", nullable=False, index=True
     )
     cleaned_data: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    contact_key: Mapped[str | None] = mapped_column(String(64), index=True)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    ranking_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     # -- Phase 2 additions: provenance + canonical identity ---------------
     # All nullable and untouched by the CSV-upload and demo-seed paths, so
@@ -138,3 +153,11 @@ class Lead(Base):
     import_run: Mapped["ImportRun | None"] = relationship(
         "ImportRun", back_populates="leads"
     )
+
+
+@event.listens_for(Lead, "before_insert")
+@event.listens_for(Lead, "before_update")
+def _contact_identity(_mapper, _connection, lead: Lead) -> None:
+    if lead.deleted_at is None:
+        lead.contact_key = make_contact_key(company_name=lead.company_name, website=lead.website,
+                                            contact_email=lead.contact_email, contact_name=lead.contact_name)

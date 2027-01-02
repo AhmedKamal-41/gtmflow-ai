@@ -9,6 +9,7 @@ state. Callers commit bounded chunks.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
@@ -45,6 +46,10 @@ def require_ranking_profile(session: Session, profile=fit_queries.ACTIVE) -> fit
     return resolved
 
 
+def _utc(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
 def _row_is_current(row: LeadFitScore, current: fit.RankingProfile | None) -> bool:
     return (
         current is not None
@@ -71,6 +76,10 @@ def fit_score_response(
     current or outdated (a fresh result is current by construction)."""
     if row is not None:
         criteria = list(row.criteria)
+        is_current = _row_is_current(row, current) and (
+            lead.ranking_changed_at is None or
+            _utc(row.created_at) >= _utc(lead.ranking_changed_at)
+        )
         return LeadFitScoreResponse(
             id=row.id,
             lead_id=lead.id,
@@ -86,7 +95,8 @@ def fit_score_response(
             evidence_coverage_pct=row.evidence_coverage_pct,
             band=row.band,
             priority=fit.priority_for_band(row.band),
-            is_current=_row_is_current(row, current),
+            is_current=is_current,
+            **fit.ranking_explanation(criteria, row.band if is_current else None),
             explanation=fit.explain(criteria, row.band),
             summary=CriteriaSummary(**fit.summarize_criteria(criteria)),
             criteria=criteria,
@@ -120,6 +130,7 @@ def fit_score_response(
         band=fit_result.band,
         priority=fit_result.priority,
         is_current=True,
+        **fit.ranking_explanation(criteria, fit_result.band),
         explanation=fit.explain(criteria, fit_result.band),
         summary=CriteriaSummary(**fit.summarize_criteria(criteria)),
         criteria=criteria,

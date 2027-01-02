@@ -15,14 +15,17 @@ const zeroDel = { attempts: 0, delivered: 0, unique_leads_delivered: 0, failed: 
 
 function metrics(overrides: Record<string, unknown> = {}) {
   return {
-    total_leads_uploaded: 10, total_leads_processed: 10, hot_leads: 2, warm_leads: 4, cold_leads: 4,
+    lead_counts: { drafted: 2, approved: 1, pending_review: 1, rejected: 0, outdated: 0, sent: 0, simulated: 1,
+      contacted: 3, replied: 2, converted: 1, replied_after_contact: 1, reply_rate: 33.33 },
+    total_leads_uploaded: 10, total_leads_processed: 10, hot_leads: 2, warm_leads: 4, cold_leads: 3,
+    ranking_state: "ready", ranking_profile_version: "2", fit_outdated_leads: 0,
     outreach_generated: 3, outreach_approved: 1, outreach_rejected: 1, outreach_pending_review: 1,
     approval_rate: 33.33, reviewed_approval_rate: 50, approval_events: 4, rejection_events: 2,
     leads_pushed: 3, unique_leads_pushed: 2, push_success_rate: 60, failed_push_count: 1,
     push_unknown_count: 1, push_pending_count: 0, real_messages_delivered: 1, mock_messages_delivered: 2,
     estimated_time_saved_minutes: 50, estimated_time_saved_hours: 0.83, average_lead_score: 60,
     missing_data_rate: 0, automation_coverage: 100,
-    fit_scored_leads: 0, fit_strong_match: 0, fit_partial_match: 0, fit_weak_match: 0, fit_insufficient_evidence: 0,
+    fit_scored_leads: 10, fit_strong_match: 2, fit_partial_match: 4, fit_weak_match: 3, fit_insufficient_evidence: 1,
     generation_by_mode: {
       mock: { drafts_generated: 2, drafts_approved: 1, drafts_rejected: 0, drafts_pending_review: 1, approval_rate: 50 },
       real: { drafts_generated: 1, drafts_approved: 0, drafts_rejected: 1, drafts_pending_review: 0, approval_rate: 0 },
@@ -66,7 +69,7 @@ describe("metrics dashboard (Phase 11)", () => {
     const del = screen.getByRole("table", { name: "Delivery by mode" });
     const drows = within(del).getAllByRole("row");
     expect(drows[2]).toHaveTextContent("Real311110");
-    expect(screen.getByText(/Real messages delivered: 1/)).toBeInTheDocument();
+    expect(screen.getByText(/Slack recorded 1 real handoffs and 2 simulations/)).toBeInTheDocument();
   });
 
   it("says plainly when everything is mock", async () => {
@@ -74,4 +77,17 @@ describe("metrics dashboard (Phase 11)", () => {
     render(<MetricsPage />);
     expect(await screen.findByLabelText("Data mode")).toHaveTextContent("no message left this app");
   });
+});
+
+it("keeps draft versions, current leads, simulations, estimates and manual outcomes separate", async () => {
+  render(<MetricsPage />);
+  expect((await screen.findByText("With a draft")).parentElement?.querySelector("dd")).toHaveTextContent("2");
+  expect(screen.getByText("Saved versions").parentElement).toHaveTextContent("3");
+  expect(screen.getByText("Sent to Slack").parentElement).toHaveTextContent("0");
+  expect(screen.getByText("Simulated handoffs").parentElement).toHaveTextContent("1");
+  expect(screen.getByText("Reply rate").parentElement).toHaveTextContent("33.33%");
+  expect(screen.getByText(/1 of 3 contacted leads/)).toBeInTheDocument();
+  expect(screen.getByText("Needs data").parentElement).toHaveTextContent("1");
+  expect(screen.getByText(/estimated at 5 minutes/)).toBeInTheDocument();
+  expect(screen.queryByText(/legacy v1/)).not.toBeInTheDocument();
 });

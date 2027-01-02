@@ -71,6 +71,31 @@ def test_same_save_can_retry_without_new_version_or_event(client, db_session):
     assert db_session.scalar(select(func.count()).select_from(WorkflowEvent).where(~WorkflowEvent.event_type.like("auth_%"))) == 1
 
 
+def test_optional_signature_preserves_old_hash_and_signed_revisions(client):
+    from hashlib import sha256
+    import json
+
+    data = payload()
+    data["profile"]["target_preferences"] = {
+        "industries": ["Healthcare"], "locations": [], "contact_roles": [], "keywords": [],
+        "company_sizes": [{"min_employees": 10, "max_employees": None}],
+    }
+    old_hash = sha256(json.dumps(data["profile"], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    original = client.post("/api/seller-profile", json=data).json()
+    assert original["content_hash"] == old_hash
+    for empty in (None, "", "   "):
+        data["profile"]["signature"] = empty
+        assert client.post("/api/seller-profile", json=data).json() == original
+    data["expected_version"] = 1
+    data["profile"]["signature"] = "  Sam Lee\r\nExample Inc.  "
+    signed = client.post("/api/seller-profile", json=data).json()
+    assert signed["version"] == 2 and signed["content_hash"] != old_hash
+    assert signed["profile"]["signature"] == "Sam Lee\nExample Inc."
+    assert client.get("/api/seller-profile/versions").json()["items"] == [signed, original]
+    data["profile"]["signature"] = "x" * 501
+    assert client.post("/api/seller-profile", json=data).status_code == 422
+
+
 def test_stale_tab_cannot_replace_newer_content(client):
     client.post("/api/seller-profile", json=payload())
     changed = payload(1)

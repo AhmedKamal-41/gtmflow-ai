@@ -44,6 +44,10 @@ class Settings:
     # Phase 10: which real provider USE_MOCK_AI=false selects. "openai" keeps
     # the pre-Phase-10 behaviour; "qwen3-4b-lora-v1" is the Phase 8 adapter
     # behind an OpenAI-compatible inference server (app/ai/lora_client.py).
+    slack_workspace_id: str = ""
+    slack_workspace_name: str = ""
+    slack_channel_name: str = ""
+    public_app_url: str = ""
     ai_provider: str = "openai"
     lora_inference_base_url: str = ""
     lora_inference_api_key: str = ""
@@ -69,8 +73,9 @@ class Settings:
     signup_allowed_email_domains: tuple[str, ...] = ()
     guest_access_enabled: bool = False
     guest_session_hours: int = 2
-    # Verification email. With no SMTP host, a mock sender prints the code to
-    # the API log (local development only; nothing is sent).
+    # Printing local development codes requires an explicit opt-in and
+    # insecure local cookies. Production deployments must configure SMTP.
+    allow_test_email: bool = False
     smtp_host: str = ""
     smtp_port: int = 587
     smtp_username: str = ""
@@ -78,21 +83,15 @@ class Settings:
     smtp_starttls: bool = True
     email_from: str = ""
 
-    @property
-    def guest_safe(self) -> bool:
-        """True when no action can send a real Slack message or call a paid,
-        per-request AI API: drafts come from the mock generator or the
-        self-hosted fine-tuned model, planning is mocked, and no Slack webhook
-        is configured."""
-        drafting_is_safe = self.use_mock_ai or self.ai_provider == "qwen3-4b-lora-v1"
-        planning_is_safe = self.use_mock_ai or self.agent_provider == "mock"
-        return drafting_is_safe and planning_is_safe and not self.slack_webhook_url
-
 
 def get_settings() -> Settings:
     return Settings(
         database_url=_normalize_database_url(os.getenv("DATABASE_URL", "")),
         openai_api_key=os.getenv("OPENAI_API_KEY", ""),
+        slack_workspace_id=os.getenv("SLACK_WORKSPACE_ID", "").strip(),
+        slack_workspace_name=os.getenv("SLACK_WORKSPACE_NAME", "").strip(),
+        slack_channel_name=os.getenv("SLACK_CHANNEL_NAME", "").strip(),
+        public_app_url=os.getenv("PUBLIC_APP_URL", "").strip(),
         slack_webhook_url=os.getenv("SLACK_WEBHOOK_URL", ""),
         use_mock_ai=_as_bool(os.getenv("USE_MOCK_AI"), default=True),
         allowed_origins=_parse_origins(os.getenv("ALLOWED_ORIGINS")),
@@ -115,6 +114,7 @@ def get_settings() -> Settings:
         ),
         guest_access_enabled=_as_bool(os.getenv("GUEST_ACCESS_ENABLED"), default=False),
         guest_session_hours=int(os.getenv("GUEST_SESSION_HOURS") or 2),
+        allow_test_email=_as_bool(os.getenv("ALLOW_TEST_EMAIL"), default=False),
         smtp_host=os.getenv("SMTP_HOST", "").strip(),
         smtp_port=int(os.getenv("SMTP_PORT") or 587),
         smtp_username=os.getenv("SMTP_USERNAME", ""),

@@ -1,9 +1,8 @@
 """One-click demo: seed a sample batch and run the whole workflow.
 
-This powers ``POST /api/demo/run`` so a freshly deployed instance is never an
-empty dashboard. It composes the same service-layer functions the real
-endpoints use: CSV ingestion, ranking, AI generation, outreach approval, and
-the Slack push, so the demo exercises real code paths, not a shortcut.
+This powers the local operator smoke test ``POST /api/demo/run``. Guest
+workspaces use only seed_sample_batch and never run the automatic review
+and delivery steps below.
 
 The demo ranks and drafts with the labeled built-in GTMFlow demonstration
 profile (passed per call, never activated): its target customers are B2B
@@ -12,7 +11,7 @@ seller profile is neither needed nor changed.
 
 The sample leads are embedded here (not read from ``sample_data/``) so the demo
 works in a deployed container where the repo's sample files aren't present. The
-10 rows mirror ``sample_data/leads_sample.csv``.
+10 rows use reserved .example domains and otherwise mirror ``sample_data/leads_sample.csv``.
 
 Each run creates a fresh batch; it never deletes existing data.
 """
@@ -42,20 +41,20 @@ DEMO_BATCH_NAME = "Demo: sample leads"
 
 # Mirrors sample_data/leads_sample.csv so the demo is self-contained in deploy.
 SAMPLE_CSV = """company_name,website,industry,contact_name,contact_email,contact_title,company_size,location,source,notes,pain_points
-Cascade Modular Homes,cascademodular.com,Housing,Sarah Chen,sarah.chen@cascademodular.com,VP Operations,240,USA,referral,high tenant maintenance request volume and leasing tour scheduling delays,"maintenance, leasing, scheduling"
-Northbridge Clinics,northbridgehealth.com,Healthcare,Anika Rao,anika.rao@northbridgehealth.com,Practice Manager,1200,USA,webinar,"patient appointment scheduling, intake forms, and front desk call volume","appointment, intake, call volume"
-Meridian Diagnostics,meridiandx.com,Healthcare,Tom Whitaker,tom@meridiandx.com,Head of Commercial,410,Canada,inbound,diagnostic order intake bottlenecks during peak weeks,intake
-Bluepine Property Partners,bluepine.io,Housing,Marcus Bell,m.bell@bluepine.io,Director of Acquisitions,85,USA,referral,acquisition pipeline tracking and follow-up gaps,follow-up
-Loopline Software,loopline.dev,SaaS,Daniel Park,dan@loopline.dev,Founder,22,UK,inbound,customer onboarding paperwork and forms automation,"paperwork, forms, automation"
-Quanta Analytics,quanta.ai,SaaS,Priya Iyer,priya.iyer@quanta.ai,VP Sales,95,USA,inbound,support call volume and follow-up forms,"support, call volume, follow-up"
-Vault Outfitters,vaultoutfitters.com,Retail,Jamie Russo,jamie.russo@vaultoutfitters.com,COO,560,USA,outbound,in-store staffing during holiday peaks,
-Sunday Pantry Co,sundaypantry.co,Retail,Lena Okafor,lena@sundaypantry.co,Head of Marketing,130,USA,inbound,D2C subscription churn and email open rates,
-Brightline Academy Network,brightline.edu,Education,Robert Klein,rklein@brightline.edu,Superintendent,780,USA,event,district-level budget cycles and procurement timelines,
-Latitude Learning,latitudelearn.com,Education,Mei Tanaka,mei.tanaka@latitudelearn.com,Director of Partnerships,60,Singapore,outbound,cross-border partnership pipeline tracking,
+Cascade Modular Homes,cascademodular.example,Housing,Sarah Chen,sarah.chen@cascademodular.example,VP Operations,240,USA,referral,high tenant maintenance request volume and leasing tour scheduling delays,"maintenance, leasing, scheduling"
+Northbridge Clinics,northbridgehealth.example,Healthcare,Anika Rao,anika.rao@northbridgehealth.example,Practice Manager,1200,USA,webinar,"patient appointment scheduling, intake forms, and front desk call volume","appointment, intake, call volume"
+Meridian Diagnostics,meridiandx.example,Healthcare,Tom Whitaker,tom@meridiandx.example,Head of Commercial,410,Canada,inbound,diagnostic order intake bottlenecks during peak weeks,intake
+Bluepine Property Partners,bluepine.example,Housing,Marcus Bell,m.bell@bluepine.example,Director of Acquisitions,85,USA,referral,acquisition pipeline tracking and follow-up gaps,follow-up
+Loopline Software,loopline.example,SaaS,Daniel Park,dan@loopline.example,Founder,22,UK,inbound,customer onboarding paperwork and forms automation,"paperwork, forms, automation"
+Quanta Analytics,quanta.example,SaaS,Priya Iyer,priya.iyer@quanta.example,VP Sales,95,USA,inbound,support call volume and follow-up forms,"support, call volume, follow-up"
+Vault Outfitters,vaultoutfitters.example,Retail,Jamie Russo,jamie.russo@vaultoutfitters.example,COO,560,USA,outbound,in-store staffing during holiday peaks,
+Sunday Pantry Co,sundaypantry.example,Retail,Lena Okafor,lena@sundaypantry.example,Head of Marketing,130,USA,inbound,D2C subscription churn and email open rates,
+Brightline Academy Network,brightline.example,Education,Robert Klein,rklein@brightline.example,Superintendent,780,USA,event,district-level budget cycles and procurement timelines,
+Latitude Learning,latitudelearn.example,Education,Mei Tanaka,mei.tanaka@latitudelearn.example,Director of Partnerships,60,Singapore,outbound,cross-border partnership pipeline tracking,
 """
 
 
-def _seed_batch(session: Session) -> tuple[LeadBatch, list[Lead]]:
+def seed_sample_batch(session: Session) -> tuple[LeadBatch, list[Lead]]:
     result = parse_csv(SAMPLE_CSV)
     batch = LeadBatch(
         name=DEMO_BATCH_NAME,
@@ -118,7 +117,7 @@ def run_demo(session: Session) -> dict[str, Any]:
     ranked only, which keeps the metrics realistic (not everything is pushed).
     Returns a summary the frontend renders as the demo result.
     """
-    batch, leads = _seed_batch(session)
+    batch, leads = seed_sample_batch(session)
 
     profile = builtin_demo_ranking_profile()
     ranked = score_leads(session, leads, persist=True, profile=profile)

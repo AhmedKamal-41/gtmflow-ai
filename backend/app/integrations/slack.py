@@ -13,17 +13,29 @@ The DB row + WorkflowEvent + lead-status update live in the service layer
 
 from __future__ import annotations
 
+import re
+from urllib.parse import urlsplit
 from typing import Any
 from uuid import UUID
 
 import httpx
 
-LEAD_URL_TEMPLATE = "http://localhost:3000/leads/{lead_id}"
 SLACK_TIMEOUT_SECONDS = 10.0
 
 
-def build_lead_url(lead_id: UUID) -> str:
-    return LEAD_URL_TEMPLATE.format(lead_id=lead_id)
+def build_lead_url(lead_id: UUID, public_app_url: str = "") -> str | None:
+    """Only a configured, public HTTPS application origin is suitable for Slack."""
+    try:
+        url = urlsplit(public_app_url)
+        host = url.hostname or ""
+        if (url.scheme != "https" or url.username is not None or url.password is not None
+                or url.port not in (None, 443) or url.path not in ("", "/") or url.query or url.fragment
+                or not re.fullmatch(r"(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,}", host)
+                or host.endswith((".local", ".localhost", ".internal"))):
+            return None
+    except ValueError:
+        return None
+    return f"https://{host}/leads/{lead_id}"
 
 
 def build_slack_payload(
@@ -43,7 +55,6 @@ def build_slack_payload(
     lead_url: str | None = None,
 ) -> dict[str, Any]:
     """Return the JSON dict to POST to Slack. Missing optional fields are skipped."""
-    url = lead_url or build_lead_url(lead_id)
 
     heading = "🔥 Hot GTM Lead" if priority == "Hot" else "GTM Lead"
     lines: list[str] = [f"{heading}: {company_name}"]
@@ -75,7 +86,7 @@ def build_slack_payload(
     if call_note:
         lines.append(f"Call note: {call_note}")
 
-    lines.append(f"Next step: Review outreach draft in GTMFlow: {url}")
+    lines.append("Next step: Review outreach draft in GTMFlow" + (f": {lead_url}" if lead_url else ""))
 
     return {"text": "\n".join(lines)}
 

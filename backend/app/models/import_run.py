@@ -9,13 +9,14 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import Uuid
 
 from app.core.database import Base
+from app.core.workspace import WorkspaceRecord
 
 if TYPE_CHECKING:
     from app.models.lead import Lead
     from app.models.source_snapshot import SourceSnapshot
 
 
-class ImportRun(Base):
+class ImportRun(WorkspaceRecord, Base):
     """One execution of the (Phase 3) importer against one SourceSnapshot.
 
     ``error_summary`` is deliberately bounded (a capped list of the first N

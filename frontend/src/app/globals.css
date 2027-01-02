@@ -32,3 +32,26 @@
     transition-duration: 0.001ms !important;
   }
 }
+
+/* Keep user-supplied names, long email addresses and draft text readable on phones. */
+main {
+  overflow-wrap: anywhere;
+}
+
+/* A system outline remains visible with high contrast mode or clipped shadows. */
+@media (forced-colors: active) {
+  :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+}
+
+@media (max-width: 639px) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),
+  select,
+  textarea {
+    max-width: 100%;
+    font-size: 1rem;
+  }
+  input[type="checkbox"], input[type="radio"] {
+    min-width: 1.125rem;
+    min-height: 1.125rem;
+  }
+}

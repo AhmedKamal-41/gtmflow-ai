@@ -6,7 +6,7 @@ FastAPI + Python service for the GTMFlow AI platform.
 
 `GET /api/assistant/status` reports the mode and whether the signed-in user can run it.
 `POST /api/assistant/plan` accepts `{batch_id, request, max_leads}` (1–5 leads) and returns
-company facts, unknowns and a tool trace. It writes an actor-stamped audit event, not drafts.
+company facts, unknowns, matched filters, eligible and matched counts and a tool trace. Unsupported or conflicting choices return `clarification_required`. The assistant handles up to 5,000 eligible leads from one complete import. It writes an actor-stamped audit event, not drafts.
 After the user confirms the shortlist, `POST /api/batches/{id}/jobs` with
 `{"job_type":"assistant_outreach","params":{"lead_ids":["<lead UUID>"]}}` queues only those
 leads through the existing grounded-generation worker. Approval and delivery remain separate.
@@ -29,7 +29,7 @@ gets up to six planner calls. Install the locked dependencies using the setup co
 
 ## Setup
 
-For a fresh isolated mock demo, use the [exact release startup commands](../docs/engineering-log/phase12-release-handoff.md#6-exact-startup-commands-local-mock-mode). They force mock integrations in both API and worker without changing an existing environment file. The commands below describe the general backend setup; inspect configuration before starting a working database.
+For a fresh isolated mock demo, use the [local setup](../README.md#local-setup). Those commands select mock integrations in both API and worker without changing an existing environment file. The commands below describe the general backend setup; inspect configuration before starting a working database.
 
 ```bash
 cd backend
@@ -75,19 +75,11 @@ Migrations are never run automatically by the app process (see `app/main.py`, wh
 
 `python -m app.core.init_db` still exists for quick local/throwaway bring-up without Alembic (e.g. a scratch SQLite file), but is not the path for anything you intend to keep or deploy.
 
-## Operator accounts (Phase 12)
+## Operator accounts
 
-Every route except the health checks, `GET /api/auth/options` and the public
-account endpoints (`login`, `register`, `verify-email`, `resend-code`, `guest`)
-needs a session. State changes require an operator, or a guest while the server
-is mock-only (a viewer may still log out). `/docs`, `/redoc` and `/openapi.json`
-are protected too.
+Each account has a private workspace. Health, authentication options and account entry points are public. Sessions protect the application, including API documentation. Operators can change their own data, viewers can read their own records and guests get a temporary sample workspace with a limited set of actions. Guest models and delivery stay local.
 
-Self-service sign-up (`SELF_SIGNUP_ENABLED=true`) emails a 6-digit code that
-must be entered before the account can sign in; without `SMTP_HOST` the code is
-printed in the API log and nothing is sent. Guest access
-(`GUEST_ACCESS_ENABLED=true`) gives each visitor a fresh, password-less account
-with a short session. Both are off by default; see `.env.example`.
+See [SMTP and recovery settings](../docs/integrations.md#account-mail) for verified accounts. Local codes require explicit test mode. Refer to [workspace migration](../docs/workspace-migration.md) before upgrading a shared database.
 
 Operator accounts are made with the CLI (the password is prompted twice and never echoed; for scripted
 setup it can come from `GTMFLOW_NEW_PASSWORD`):
@@ -149,7 +141,7 @@ Both return:
 { "status": "ok", "service": "gtmflow-ai-backend", "version": "0.1.0" }
 ```
 
-## Background jobs (Phase 10)
+## Background jobs
 
 Long batch operations can run as durable background jobs instead of inside
 the request. Queue them with `POST /api/batches/{batch_id}/jobs` (or the
@@ -160,10 +152,7 @@ python -m app.jobs.worker            # runs until SIGINT/SIGTERM
 python -m app.jobs.worker --drain    # processes every claimable job, then exits
 ```
 
-Job types: `fit_score`, `legacy_score`, `generate_summary`,
-`generate_outreach` (param `skip_existing`, default true), `push_hot`
-(param `force`, default false; delivers only approved drafts), and `assistant_outreach`
-(param `lead_ids`, 1–5 distinct UUIDs in this batch; always skips existing outreach drafts).
+Queue ranking with `fit_score`, or generation with `generate_summary` and `generate_outreach`. The `assistant_outreach` and `selected_outreach` handlers require `params.lead_ids` in one import, up to 5 and 25 IDs respectively. Selected outreach checks current ranking. Outreach defaults to skipping existing drafts. Pass `params.regenerate=true` to regenerate existing drafts only. `GET /api/batches/{id}/eligibility` returns counts. Repeat `lead_id` up to 25 times for selected IDs. For assistant picks include `job_type=assistant_outreach`. `push_hot` cannot confirm real Slack posts.
 
 - **Progress:** `GET /api/jobs/{id}` (counts, `progress_pct`); items with
   `GET /api/jobs/{id}/items`; list with `GET /api/jobs?batch_id=`.
@@ -172,22 +161,23 @@ Job types: `fit_score`, `legacy_score`, `generate_summary`,
   instead of queued twice.
 - **Worker shutdown:** a stopped worker hands its job back at once. A killed
   worker's job is taken over after its lease (60 s) expires.
-- **Retries:** transient provider errors are retried up to 3 times per item;
-  assistant draft items have one worker-level attempt, and Slack deliveries are never retried automatically.
+- **Retries:** transient provider errors are retried for up to 3 attempts per item.
+  Selected and assistant draft items have one worker-level attempt, and Slack deliveries are never retried automatically.
 
 The worker uses the same `.env` as the API. **If `.env` has
 `USE_MOCK_AI=false`, the worker makes real (possibly paid) model calls.**
 
-## Slack delivery (Phase 11)
+## Imports
 
-Every push goes through a delivery ledger: a repeat push of an already
-delivered draft returns the earlier row with `replay: true` and sends
-nothing. A deliberate re-send needs `"redeliver": true` (single lead) or
-`"force": true` (batch route and `push_hot` job). A timeout or dropped
-connection is recorded as `status: "unknown"` and is never resent
-automatically; after checking the channel, record the finding with
-`POST /api/pushes/{push_id}/resolve` (`confirmed_delivered` or
-`confirmed_not_delivered`). Guarantees: `docs/integrations.md`.
+`POST /api/batches/preview` accepts a multipart CSV file with an optional JSON `mapping` string from source headers to canonical fields. A blank target ignores a column. The response includes suggested mappings, five sample rows, counts and validation errors. Correct duplicate headers, invalid email addresses and row lengths. The upload needs at least one valid lead with `company_name`.
+
+Use the same file and mapping at `POST /api/batches/upload`. Choose `duplicate_policy=skip` or `merge`. Merging fills blanks on the existing record and retains its original import. A matching opt-out applies even when a duplicate is skipped. Omitting the policy preserves the original separate-import behavior. Counts distinguish inserted, merged, skipped and invalid rows. Preview includes all row errors, upload includes up to 50 examples.
+
+Writes commit in chunks of 500 valid rows. For a partial or interrupted upload, supply `resume_batch_id` for that import with identical file bytes, mapping and policy. The cursor counts processed duplicates too. Older uploads require the original automatic mapping. An ordinary upload without the ID starts a new import.
+
+## Slack delivery
+
+See the [preview and delivery protocol](../docs/integrations.md#slack-incoming-webhook). Real handoffs require a current single-lead preview. Force cannot override approval, confirmed delivery or contact holds.
 
 ## AI providers
 
@@ -205,10 +195,11 @@ listing exactly the flags shown.
 ## Run tests
 
 ```bash
-pytest
+unset TEST_DATABASE_URL
+python -m pytest -q
 ```
 
-The suite runs against in-memory SQLite via a dependency-overridden `get_session`. No Postgres, no OpenAI key, no Slack webhook required.
+Without `TEST_DATABASE_URL` the suite uses in-memory SQLite and skips PostgreSQL-specific checks. Follow the [isolated runbook](../docs/deployment.md#isolated-verification) for the separate PostgreSQL run.
 
 ## API endpoints
 
@@ -229,79 +220,45 @@ The suite runs against in-memory SQLite via a dependency-overridden `get_session
 | GET | `/api/leads?batch_id=…` | All leads, optionally filtered by batch |
 | GET | `/api/leads/{lead_id}` | One lead |
 
-### Scoring
+### Ranking and inbox
 
-| Method | Path | Notes |
-|---|---|---|
-| POST | `/api/leads/{lead_id}/score` | Upserts `LeadScore`; sets `Lead.status="scored"`; emits `WorkflowEvent("lead_scored")` |
-| POST | `/api/batches/{batch_id}/score` | Loops every lead in the batch; returns Hot/Warm/Cold counts + avg |
-| GET | `/api/leads/{lead_id}/score` | 404 if never scored |
+Use `POST /api/leads/{id}/fit-score` or `POST /api/batches/{id}/fit-score` with an active target profile. `GET /api/inbox` supports `stage`, `priority`, `q`, `batch_id`, `actionable`, `limit` and `offset`. The total reflects the filters. Counts remain workspace-wide.
 
 ### AI generation
 
 | Method | Path | Notes |
 |---|---|---|
-| POST | `/api/leads/{lead_id}/generate-summary` | Persists `AIOutput(output_type="company_summary")`; mock by default |
-| POST | `/api/leads/{lead_id}/generate-outreach` | Persists `AIOutput(output_type="outreach_email")`; pulls the latest summary into context |
+| POST | `/api/leads/{lead_id}/generate-summary` | Persists `AIOutput(output_type="company_summary")`; local templates by default |
+| POST | `/api/leads/{lead_id}/generate-outreach` | Persists `AIOutput(output_type="outreach_email")`; requires an active seller and eligible contact |
 | GET | `/api/leads/{lead_id}/ai-outputs` | All outputs for one lead, newest first |
 | GET | `/api/leads/{lead_id}/latest-ai-output?output_type=…` | 404 if no output of that type |
 
 ### Slack push
 
-| Method | Path | Notes |
-|---|---|---|
-| POST | `/api/leads/{lead_id}/push` | Body: `{integration_type, force?}`. 400 if unscored or non-Hot without `force`. 400 if the lead's status is `do_not_contact`/`disqualified`/`unsubscribed` -- **not overridable by `force`**, regardless of score. Mock when `SLACK_WEBHOOK_URL` empty. |
-| POST | `/api/batches/{batch_id}/push-hot` | Pushes every Hot lead; skips already-pushed unless `force`; blocked-status leads are reported separately as `status: "blocked"` in `results`, never pushed |
-| GET | `/api/leads/{lead_id}/pushes` | Push history, newest first |
+Preview with `GET /api/leads/{id}/push-preview`. Confirm with `POST /api/leads/{id}/push` and the exact preview hash. Inspect `GET /api/leads/{id}/pushes` for recorded attempts.
 
 ### Outreach review
 
 | Method | Path | Notes |
 |---|---|---|
-| POST | `/api/leads/{lead_id}/approve-outreach` | Body: `{ai_output_id}` (required). 404 if unknown, 400 if the output belongs to a different lead or isn't outreach, 409 if a newer outreach draft now exists for this lead (stale draft). Idempotent: an identical repeat returns the existing review, `idempotent_replay: true`. |
-| POST | `/api/leads/{lead_id}/reject-outreach` | Body: `{ai_output_id, reason?}` (ai_output_id required). Same validation as approve. |
+| POST | `/api/leads/{lead_id}/approve-outreach` | Supply `ai_output_id`, `content_hash` and all required `acknowledged_quality_flags` codes. 404 if unknown, 400 if the output belongs to a different lead or isn't outreach, 409 if a newer outreach draft now exists for this lead (stale draft). Idempotent: an identical repeat returns the existing review, `idempotent_replay: true`. |
+| POST | `/api/leads/{lead_id}/reject-outreach` | Supply `ai_output_id`, `content_hash` and a nonempty `reason`. |
 
 ### Metrics
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/api/metrics/dashboard` | 18-field adoption + ROI dashboard. Empty DB returns all zeros. |
+| GET | `/api/metrics/dashboard` | [Current lead stages, recorded outcomes, draft history and delivery measures](../docs/metrics.md). |
 
-## Sample curl commands
+## Sample local API calls
 
-Sign in first (see "Operator accounts"); `$TOKEN` is the `csrf_token` from
-the login response.
+Use the private cookie jar and CSRF token obtained during sign-in. Replace the sample file and mapping as needed.
 
 ```bash
-A='-b jar -H Content-Type:application/json'   # the session cookie from the login step
-C="-H X-CSRF-Token:$TOKEN"
-
-curl -b jar $C -X POST http://localhost:8000/api/batches/upload \
-  -F "batch_name=Demo Leads" -F "file=@../sample_data/leads_sample.csv"
-curl -b jar $C -X POST http://localhost:8000/api/batches/<batch_id>/score
-curl -b jar $C -X POST http://localhost:8000/api/leads/<lead_id>/generate-outreach   # needs an active seller profile
-
-# Approve the exact draft shown: its id and content_hash come from the
-# generate/latest-ai-output response; list any quality_flags codes you reviewed.
-curl $A $C -X POST http://localhost:8000/api/leads/<lead_id>/approve-outreach \
-  -d '{"ai_output_id": "<id>", "content_hash": "<content_hash>", "acknowledged_quality_flags": []}'
-
-# Deliver (mock unless SLACK_WEBHOOK_URL is set); a repeat is a replay
-curl $A $C -X POST http://localhost:8000/api/leads/<lead_id>/push -d '{"integration_type": "slack"}'
-
-# Queue a background job; a worker (python -m app.jobs.worker) runs it
-curl $A $C -X POST http://localhost:8000/api/batches/<batch_id>/jobs -d '{"job_type": "fit_score"}'
-
-curl -b jar http://localhost:8000/api/metrics/dashboard
+curl -b jar -H "X-CSRF-Token: $TOKEN" -F 'file=@../sample_data/leads_sample.csv' http://localhost:8000/api/batches/preview
+curl -b jar -H "X-CSRF-Token: $TOKEN" -F 'file=@../sample_data/leads_sample.csv' -F duplicate_policy=skip http://localhost:8000/api/batches/upload
+curl -b jar 'http://localhost:8000/api/inbox?actionable=true&limit=10'
 ```
-
-## Mock vs real modes
-
-| Subsystem | Default | How to flip to real |
-|---|---|---|
-| AI | mock (`MockAIClient`) | `USE_MOCK_AI=false` plus `AI_PROVIDER=openai` with `OPENAI_API_KEY` (paid), or `AI_PROVIDER=qwen3-4b-lora-v1` with `LORA_INFERENCE_BASE_URL`. Misconfiguration fails before any network call. |
-| Slack | mock (`mock_success`) | `SLACK_WEBHOOK_URL=https://hooks.slack.com/services/…`. Never logged or returned. |
-| Database | PostgreSQL (`DATABASE_URL`) | Tests use in-memory SQLite, or `TEST_DATABASE_URL` for a disposable PostgreSQL |
 
 ## Test notes
 
@@ -333,11 +290,4 @@ tests/              # pytest suite
 
 ## Release verification
 
-The complete gate is `.github/workflows/release.yml`: Python 3.12, Node 24, a fresh PostgreSQL 16 service, both complete backend suites, frontend tests/typecheck/build, and `scripts/verify_release.py --with-frontend`. The harness requires an empty loopback PostgreSQL database named `gtmflow_phase12_*`; without a URL it uses temporary SQLite and explicitly skips migration verification. Historical migrations require PostgreSQL. Current results and audit coverage: [Phase 12 handoff](../docs/engineering-log/phase12-release-handoff.md), [dependency review](../docs/dependency-security.md).
-
-## Not implemented
-
-Deployment (hosting, TLS, a persistent model server), real email sending,
-HubSpot/Salesforce/Sheets, multi-tenancy and self-service registration (by
-design). Current status and release blockers:
-`../docs/engineering-log/phase-status.md` and `../docs/engineering-log/phase12-release-handoff.md`.
+Follow the [isolated test runbook](../docs/deployment.md#isolated-verification). The PostgreSQL test suite drops tables. Use a new, disposable database and a second empty database for the release harness.

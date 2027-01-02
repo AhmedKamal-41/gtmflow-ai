@@ -4,6 +4,9 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { useAuth } from "@/components/AuthProvider";
+import { leadsReturnPath } from "@/lib/leadNavigation";
+import { DraftActions } from "@/components/DraftActions";
 import { draftModelLabel } from "@/components/AIStatusProvider";
 import { AIOutputCard } from "@/components/AIOutputCard";
 import { Button } from "@/components/Button";
@@ -14,12 +17,16 @@ import { Icon } from "@/components/Icon";
 import { LoadingState } from "@/components/LoadingState";
 import { PageHeader } from "@/components/PageHeader";
 import { RankingBadge } from "@/components/PriorityBadge";
+import { LeadsActivity } from "@/components/LeadsActivity";
+import { SlackHandoff } from "@/components/SlackHandoff";
 import { PushHistory } from "@/components/PushHistory";
 import { RankingCard } from "@/components/RankingCard";
 import { StatusBadge } from "@/components/StatusBadge";
 import { usePaginatedHistory } from "@/hooks/usePaginatedHistory";
 import {
   APIError,
+  type DraftOptions,
+  type PushPreview,
   approveOutreach,
   resolvePush,
   generateOutreach,
@@ -59,8 +66,12 @@ type ActionLabel =
   | null;
 
 export default function LeadDetailPage() {
+  const { session } = useAuth();
+  const guest = session?.role === "guest";
   const params = useParams<{ leadId: string }>();
   const leadId = params?.leadId ?? "";
+  const [backPath, setBackPath] = useState("/leads");
+  useEffect(() => setBackPath(leadsReturnPath(window.location.search)), [leadId]);
 
   const [lead, setLead] = useState<Lead | null>(null);
   // The lead's ranking against the active seller profile's target
@@ -104,6 +115,9 @@ export default function LeadDetailPage() {
   const [flagsAckFor, setFlagsAckFor] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState("");
   const [editing, setEditing] = useState(false);
+  const [tone, setTone] = useState<DraftOptions["tone"]>("professional");
+  const [length, setLength] = useState<DraftOptions["length"]>("standard");
+  const [editConflict, setEditConflict] = useState(false);
   const [editFields, setEditFields] = useState({ subject: "", email_body: "", call_note: "" });
   const [loadingLead, setLoadingLead] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -232,6 +246,10 @@ export default function LeadDetailPage() {
 
   useEffect(() => {
     generationRef.current += 1;
+    setTone("professional");
+    setLength("standard");
+    setEditConflict(false);
+    setFlagsAckFor(null);
     setBusy(null);
     setInfo(null);
     setRejecting(false);
@@ -264,6 +282,7 @@ export default function LeadDetailPage() {
       return true;
     } catch (e) {
       if (generationRef.current !== generation) return false;
+      if (label === "Edit" && e instanceof APIError && e.status === 409) setEditConflict(true);
       setError(
         e instanceof APIError
           ? (e.detail ?? e.message)
@@ -280,39 +299,61 @@ export default function LeadDetailPage() {
   // Current restrictions are re-checked immediately before sending, not
   // taken from whatever this page loaded earlier (the backend enforces
   // the same exclusions again at dispatch).
-  async function pushWithCurrentCheck() {
+  async function pushWithCurrentCheck(preview: PushPreview) {
     const generation = generationRef.current;
-    const fresh = await getLeadReadiness(leadId);
-    if (generationRef.current !== generation) {
-      throw new Error("Navigated to another lead before pushing; nothing sent.");
+    setBusy("Push");
+    setInfo(null);
+    setError(null);
+    try {
+      const fresh = await getLeadReadiness(leadId);
+      if (generationRef.current !== generation) throw new Error("You left the lead. Nothing was sent.");
+      setReadiness(fresh);
+      if (fresh.eligibility.excluded) {
+        throw new Error(`Not pushed: excluded from routing (${fresh.eligibility.reasons.join(", ")}).`);
+      }
+      return await pushLead(leadId, preview.requires_confirmation, preview.preview_hash);
+    } finally {
+      if (generationRef.current === generation) {
+        pushesHistory.refresh();
+        setBusy(null);
+      }
     }
-    setReadiness(fresh);
-    if (fresh.eligibility.excluded) {
-      throw new Error(
-        `Not pushed: excluded from routing (${fresh.eligibility.reasons.join("; ")}).`,
-      );
-    }
-    return pushLead(leadId, pushForce);
   }
 
-  if (loadingLead && !lead) {
-    return error ? <ErrorMessage>{error}</ErrorMessage> : <LoadingState />;
-  }
+  // Only the explicit demo CTA can start a free local draft. Consume the
+  // flag before the request so refresh and Back cannot repeat it.
+  useEffect(() => {
+    if (!guest || lead?.id !== leadId || loadingLead || busy || latestOutreach !== null ||
+        sellerStatus?.state !== "active") return;
+    const url = new URL(window.location.href);
+    if (url.searchParams.get("draft") !== "1") return;
+    url.searchParams.delete("draft");
+    window.history.replaceState(window.history.state, "", url);
+    void runAction("Outreach", () => generateOutreach(leadId));
+  }, [guest, lead?.id, leadId, loadingLead, busy, latestOutreach, sellerStatus?.state]);
+
   if (!lead) {
-    return error ? <ErrorMessage>{error}</ErrorMessage> : <LoadingState />;
+    return error ? (
+      <div className="space-y-3">
+        <ErrorMessage>{error}</ErrorMessage>
+        <Button variant="secondary" onClick={() => void load()}>Retry loading lead</Button>
+      </div>
+    ) : <LoadingState text="Loading lead…" />;
   }
 
-  // A lead whose current ranking isn't Hot is pushed with force (the rep's
-  // explicit choice). Force never overrides a routing exclusion, a block or
-  // the approval check (backend-enforced), and the backend still requires a
-  // current ranking.
-  const pushForce = !(fitScore?.is_current && fitScore.priority === "Hot");
+  const blocked = ["do_not_contact", "unsubscribed", "disqualified", "needs_review"].includes(lead.status);
   // Delivery also needs a current approval of the exact draft; the backend
   // enforces it at dispatch, this only avoids offering a doomed push.
+  const exactDraft = !!latestOutreach && reviewState?.draft_id === latestOutreach.id &&
+    reviewState.draft_content_hash === latestOutreach.content_hash;
+  const staleDraft = reviewState?.delivery_blockers.some(code => [
+    "draft_not_from_active_seller_profile", "draft_inputs_changed_since_generation",
+  ].includes(code));
+  const approved = exactDraft && reviewState?.approval_applicable && !staleDraft;
   const pushBlocked =
-    readiness === undefined ||
+    blocked || editing || busy !== null || readiness === undefined ||
     readiness.eligibility.excluded ||
-    (reviewState !== undefined && !reviewState.approval_applicable);
+    !approved;
   // Actions that target a specific draft are only enabled once the
   // authoritative lookup has actually resolved to a real draft -- never
   // while it's still in flight (`undefined`, not yet resolved this
@@ -322,6 +363,7 @@ export default function LeadDetailPage() {
   const draftFlagCodes = Array.from(
     new Set((latestOutreach?.quality_flags ?? []).map((flag) => flag.code)),
   ).sort();
+  const unresolved = draftFlagCodes.includes("placeholder_text");
   const flagsAcknowledged =
     draftFlagCodes.length === 0 || (latestOutreach != null && flagsAckFor === latestOutreach.id);
   const canEditOutreach =
@@ -336,6 +378,7 @@ export default function LeadDetailPage() {
       call_note: String(content.call_note ?? ""),
     });
     setRejecting(false);
+    setEditConflict(false);
     setEditing(true);
   }
 
@@ -349,7 +392,10 @@ export default function LeadDetailPage() {
       }),
     );
     // On failure the editor stays open with the text intact.
-    if (saved) setEditing(false);
+    if (saved) {
+      setFlagsAckFor(null);
+      setEditing(false);
+    }
   }
 
   async function confirmReject() {
@@ -366,14 +412,17 @@ export default function LeadDetailPage() {
   // Known to have no active seller revision: generation would be refused,
   // so don't offer it. When the status is unknown the backend decides.
   const outreachUnavailable =
-    sellerStatus !== undefined && sellerStatus.state !== "active";
+    blocked || (sellerStatus !== undefined && sellerStatus.state !== "active");
   const activeSellerProfileId =
     sellerStatus === undefined ? undefined : (sellerStatus.active_profile?.id ?? null);
 
   const draftAuthor = latestOutreach ? draftModelLabel(latestOutreach.model_used) : null;
   const reviewActions = canReviewOutreach && latestOutreach ? (
     <div className="flex flex-wrap items-center gap-2">
-      {draftFlagCodes.length > 0 && (
+      {unresolved && <p role="alert" className="w-full text-sm text-red-800">Replace all placeholders and save the edited draft before approval.</p>}
+      {reviewState && !exactDraft && <p role="alert" className="w-full text-sm text-amber-900">The draft changed. Refresh to review the latest version.</p>}
+      {staleDraft && <p className="w-full text-sm text-amber-900">Lead or seller details changed. Regenerate the draft before approving it.</p>}
+      {!unresolved && !approved && !staleDraft && draftFlagCodes.length > 0 && (
         <label className="flex w-full items-center gap-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-900">
           <input
             type="checkbox"
@@ -388,7 +437,7 @@ export default function LeadDetailPage() {
       <Button
         icon="check"
         loading={busy === "Approve"}
-        disabled={!flagsAcknowledged}
+        disabled={!exactDraft || unresolved || staleDraft || !flagsAcknowledged || editing || busy !== null || !!approved}
         onClick={() =>
           runAction("Approve", () =>
             approveOutreach(
@@ -400,7 +449,7 @@ export default function LeadDetailPage() {
           )
         }
       >
-        Approve outreach
+        {approved ? "Approved" : "Approve outreach"}
       </Button>
       {canEditOutreach && (
         <Button variant="secondary" disabled={busy !== null} onClick={startEditing}>
@@ -424,9 +473,10 @@ export default function LeadDetailPage() {
     <div className="space-y-6">
       <PageHeader
         title={lead.company_name}
-        back={{ href: "/leads", label: "All leads" }}
+        back={{ href: backPath, label: backPath === "/leads" ? "All leads" : "Back to results" }}
         description={
           <span className="flex flex-wrap items-center gap-2">
+            {!fitScore && !loadingLead && <RankingBadge priority={null} band={null} />}
             {fitScore && (
               <RankingBadge
                 priority={fitScore.is_current ? fitScore.priority : null}
@@ -435,22 +485,35 @@ export default function LeadDetailPage() {
               />
             )}
             <StatusBadge status={lead.status} />
+            {fitScore?.is_current && fitScore.priority && <span className="text-slate-600">{fitScore.fit_score}/{fitScore.max_fit_score}</span>}
             {lead.industry && <span className="text-slate-500">· {lead.industry}</span>}
             {lead.location && <span className="text-slate-500">· {lead.location}</span>}
           </span>
         }
-        actions={
+        actions={<>
+          {session?.role === "operator" && !editing && <Link href={`/leads/${lead.id}/edit`}
+            className="rounded-lg border bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50">Edit lead</Link>}
           <Button
             variant="ghost"
             icon="refresh"
             loading={busy === "Refresh"}
+            disabled={editing || busy !== null}
             onClick={() => runAction("Refresh", async () => undefined)}
           >
             Refresh
           </Button>
-        }
+        </>}
       />
 
+      {blocked && <div role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
+        <strong>Outreach blocked.</strong> {lead.status === "needs_review" ? "Check the contact preference before proceeding." : "This contact is excluded from outreach."}
+        {" "}Editing or importing this contact again keeps that restriction in place.
+      </div>}
+      {!blocked && fitScore?.is_current && (fitScore.strongest_match || !!fitScore.missing_fields?.length) && <div className="rounded-lg bg-slate-50 px-4 py-3 text-sm text-slate-700">
+        <strong>{fitScore.priority ? "Why this lead" : "More information needed"}</strong>
+        {fitScore.strongest_match && <p className="mt-1">{fitScore.strongest_match}</p>}
+        {!!fitScore.missing_fields?.length && <p className="mt-1">Missing information includes {fitScore.missing_fields.slice(0, 3).join(", ")}.</p>}
+      </div>}
       <SellerStatusNotice
         status={sellerStatus}
         error={sellerStatusError}
@@ -463,9 +526,9 @@ export default function LeadDetailPage() {
           {info}
         </div>
       )}
-      {error && <ErrorMessage>{error}</ErrorMessage>}
+      {error && !editing && <ErrorMessage>{error}</ErrorMessage>}
 
-      <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_20rem]">
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_20rem]">
         <div className="min-w-0 space-y-6">
           <section aria-labelledby="draft-heading" className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -475,19 +538,33 @@ export default function LeadDetailPage() {
                 </h2>
                 <p className="text-sm text-slate-500">
                   {draftAuthor
-                    ? `Written by: ${draftAuthor}. Every claim is checked against this lead's record before it is saved.`
+                    ? `Written by: ${draftAuthor}. Automated checks can miss mistakes. Verify names and claims before use.`
                     : "Drafts use only this lead's record and your seller profile."}
                 </p>
               </div>
-              <div className="flex flex-wrap gap-2">
+              <div className="flex flex-wrap items-end gap-2">
+                <label className="text-xs font-medium text-slate-700">Tone
+                  <select className="mt-1 block rounded-lg border bg-white px-2 py-2 text-sm" value={tone} disabled={editing || !!busy}
+                    onChange={event => setTone(event.target.value as DraftOptions["tone"])}>
+                    <option value="professional">Professional</option><option value="friendly">Friendly</option><option value="direct">Direct</option>
+                  </select>
+                </label>
+                <label className="text-xs font-medium text-slate-700">Length
+                  <select className="mt-1 block rounded-lg border bg-white px-2 py-2 text-sm" value={length} disabled={editing || !!busy}
+                    onChange={event => setLength(event.target.value as DraftOptions["length"])}>
+                    <option value="standard">Standard</option><option value="short">Short</option>
+                  </select>
+                </label>
                 <Button
                   variant={latestOutreach ? "secondary" : "primary"}
                   icon="sparkles"
                   loading={busy === "Outreach"}
-                  disabled={outreachUnavailable}
-                  onClick={() => runAction("Outreach", () => generateOutreach(leadId))}
+                  disabled={outreachUnavailable || editing || rejecting || busy !== null || latestOutreach === undefined}
+                  onClick={() => runAction("Outreach", () => generateOutreach(leadId, {
+                    tone, length, ...(latestOutreach ? { expected_output_id: latestOutreach.id } : {}),
+                  }))}
                 >
-                  Generate outreach
+                  {latestOutreach ? "Regenerate draft" : "Generate outreach"}
                 </Button>
               </div>
             </div>
@@ -503,8 +580,8 @@ export default function LeadDetailPage() {
                   <div className="space-y-2">
                     <ErrorMessage>{outreachLookupError}</ErrorMessage>
                     <div className="text-xs text-slate-500">
-                      Approve/reject are disabled until this lookup succeeds --
-                      never falls back to a stale or guessed draft.
+                      Reload the saved draft to continue.
+                      <Button size="sm" variant="secondary" onClick={() => void load()}>Retry draft lookup</Button>
                     </div>
                   </div>
                 </Card>
@@ -513,7 +590,7 @@ export default function LeadDetailPage() {
               )
             ) : latestOutreach === null ? (
               <div className="rounded-xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-600">
-                No outreach draft yet. Press <em>Generate outreach</em> to write one.
+                {blocked ? "Drafting is unavailable for this contact." : <>No outreach draft yet. Press <em>Generate outreach</em> to write one.</>}
               </div>
             ) : (
               <AIOutputCard
@@ -571,12 +648,20 @@ export default function LeadDetailPage() {
                     />
                   </label>
                 ))}
-                <div className="flex gap-2">
-                  <Button loading={busy === "Edit"} onClick={() => void saveEdit()}>
+                {error && <ErrorMessage>{error}</ErrorMessage>}
+                {editConflict && <p role="alert" className="text-sm text-amber-900">
+                  This revision changed while you were editing. Copy your changes before reloading the saved draft.
+                </p>}
+                <div className="flex flex-wrap gap-2">
+                  <Button disabled={editConflict || !editFields.subject.trim() || !editFields.email_body.trim()} loading={busy === "Edit"} onClick={() => void saveEdit()}>
                     Save as new revision
                   </Button>
-                  <Button variant="ghost" disabled={busy === "Edit"} onClick={() => setEditing(false)}>
-                    Cancel
+                  <Button variant="ghost" disabled={busy === "Edit"} onClick={() => {
+                    setEditing(false);
+                    setError(null);
+                    if (editConflict) { setEditConflict(false); void load(); }
+                  }}>
+                    {editConflict ? "Discard and reload" : "Cancel"}
                   </Button>
                 </div>
               </div>
@@ -590,29 +675,21 @@ export default function LeadDetailPage() {
                 error={reviewStateError}
                 onRetry={() => void refreshReviewState(generationRef.current)}
               />
-              {reviewActions}
+              {blocked ? <p className="text-sm">This email is available for reference only.</p> : editing ? <p role="status" className="text-sm">Save or cancel your changes to continue.</p> : reviewActions}
+              {!blocked && !editing && latestOutreach && approved && (
+                <DraftActions key={latestOutreach.id} output={latestOutreach} company={lead.company_name} />
+              )}
             </div>
           </Card>
 
-          <Card title="Send to Slack" icon="send" subtitle="Approved drafts go to your team's Slack channel. Nothing is sent twice.">
+          <LeadsActivity key={leadId} leadId={leadId} blocked={blocked} />
+          <Card title="Slack handoff" icon="send" subtitle={guest ? "Practice sharing an approved draft inside the demo." : "Optional team handoff. You can copy or export an approved draft without Slack."}>
             <div className="space-y-4">
-              <div className="flex flex-wrap items-center gap-3">
-                <Button
-                  icon="send"
-                  loading={busy === "Push"}
-                  disabled={pushBlocked}
-                  onClick={() => runAction("Push", pushWithCurrentCheck)}
-                >
-                  Push to Slack
-                </Button>
-                {pushBlocked && (
-                  <span className="text-sm text-slate-500">
-                    {readiness?.eligibility.excluded
-                      ? "This lead is excluded from routing."
-                      : "Approve the current draft first."}
-                  </span>
-                )}
-              </div>
+              <SlackHandoff key={leadId + ":" + latestOutreach?.id + ":" + !!approved}
+                leadId={leadId} draftId={latestOutreach?.id} contentHash={latestOutreach?.content_hash}
+                pending={busy === "Push"} disabled={pushBlocked} confirm={pushWithCurrentCheck}
+                reason={blocked || readiness?.eligibility.excluded ? "This lead is excluded from routing."
+                  : !approved ? "Approve the current draft first." : undefined} />
               <section>
                 <div className="mb-2 flex items-center justify-between">
                   <h3 className="text-sm font-semibold text-slate-900">Push history</h3>
@@ -628,7 +705,7 @@ export default function LeadDetailPage() {
                   emptyLabel="Not sent yet."
                   renderItems={(items) => (
                     <PushHistory
-                      pushes={items}
+                      pushes={items} currentDraftId={approved ? latestOutreach?.id : undefined}
                       onResolve={(pushId, resolution) =>
                         void runAction("Resolve", () => resolvePush(pushId, resolution))
                       }
@@ -640,7 +717,7 @@ export default function LeadDetailPage() {
           </Card>
         </div>
 
-        <aside className="space-y-6">
+        <aside className="min-w-0 space-y-6">
           <Card title="Contact" icon="users">
             <dl className="space-y-3">
               <Field label="Name" value={lead.contact_name} />
@@ -668,7 +745,7 @@ export default function LeadDetailPage() {
               <Button
                 variant="ghost"
                 size="sm"
-                loading={busy === "Rank"}
+                loading={busy === "Rank"} disabled={editing || busy !== null}
                 onClick={() => runAction("Rank", () => scoreLeadFit(leadId))}
               >
                 {fitScore ? "Rank again" : "Rank lead"}
@@ -738,7 +815,7 @@ export default function LeadDetailPage() {
                 <Button
                   variant="secondary"
                   size="sm"
-                  loading={busy === "Summary"}
+                  loading={busy === "Summary"} disabled={editing || busy !== null}
                   onClick={() => runAction("Summary", () => generateSummary(leadId))}
                 >
                   Generate summary

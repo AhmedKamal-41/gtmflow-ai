@@ -19,7 +19,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.actor import actor_label, current_actor
+from app.core.workspace import ARCHIVE
 from app.models import LeadBatch, WorkflowEvent
+from app.models.auth import ROLE_GUEST, User
 from app.models.background_job import (
     ACTIVE_JOB_STATUSES,
     JOB_CANCELLED,
@@ -48,8 +50,10 @@ class JobError(Exception):
 
 
 def _event(session: Session, job: BackgroundJob, event_type: str, **data: Any) -> None:
+    # Recovery and crash-loop events run during global polling, before the
+    # runner has installed the job's actor. Always use the job's own scope.
     session.add(WorkflowEvent(
-        batch_id=job.batch_id, event_type=event_type,
+        workspace_id=job.workspace_id, batch_id=job.batch_id, event_type=event_type,
         event_data={"job_id": str(job.id), "job_type": job.job_type, **data},
     ))
 
@@ -59,7 +63,7 @@ def enqueue(session: Session, job_type: str, batch_id: UUID, params: dict[str, A
     """Queue one job for a batch. Returns (job, created). An identical job
     type already queued or running for the same batch is returned instead
     of queueing a duplicate. The caller commits."""
-    from app.jobs.handlers import HANDLERS, RETIRED_JOB_TYPES, SELECTION_JOB_TYPES
+    from app.jobs.handlers import GUEST_JOB_TYPES, HANDLERS, RETIRED_JOB_TYPES, SELECTION_JOB_TYPES
 
     if job_type in RETIRED_JOB_TYPES:
         raise JobError(400, f"The '{job_type}' job type was retired. Leads are ranked with 'fit_score' "
@@ -67,9 +71,29 @@ def enqueue(session: Session, job_type: str, batch_id: UUID, params: dict[str, A
     handler = HANDLERS.get(job_type)
     if handler is None:
         raise JobError(400, f"Unknown job type '{job_type}'. Known: {', '.join(sorted(set(HANDLERS) - RETIRED_JOB_TYPES))}.")
-    if session.get(LeadBatch, batch_id) is None:
+    actor = current_actor()
+    if actor.role == ROLE_GUEST:
+        if job_type not in GUEST_JOB_TYPES:
+            raise JobError(403, "This action is unavailable in guest mode.")
+        # Reset and cleanup take this same lock before checking the queue.
+        # Either they see the new job or we see that the old batch is gone.
+        guest = session.scalar(select(User.id).where(
+            User.id == actor.workspace_id, User.role == ROLE_GUEST, User.is_active.is_(True),
+        ).with_for_update())
+        if guest is None:
+            raise JobError(403, "This guest workspace is no longer available.")
+    batch = session.get(LeadBatch, batch_id)
+    if batch is None or (actor.workspace_id is not None and batch.workspace_id != actor.workspace_id):
         raise JobError(404, "Batch not found")
+    owner_id = UUID(actor.user_id) if actor.user_id else None
+    if actor.workspace_id is not None and owner_id != actor.workspace_id:
+        raise JobError(403, "Cannot queue work for another workspace.")
     clean = handler.validate_params(params or {})
+    if job_type == "generate_outreach":
+        from app.models.lead_batch import INCOMPLETE_BATCH_STATUSES
+
+        if batch.status in INCOMPLETE_BATCH_STATUSES:
+            raise JobError(409, "Finish this import before preparing drafts.")
     if job_type in SELECTION_JOB_TYPES:
         from app.jobs.handlers import validate_assistant_selection
 
@@ -79,14 +103,14 @@ def enqueue(session: Session, job_type: str, batch_id: UUID, params: dict[str, A
     key = f"{job_type}:{batch_id}"
     existing = session.scalar(select(BackgroundJob).where(BackgroundJob.dedupe_key == key))
     if existing is not None:
-        if job_type in SELECTION_JOB_TYPES and existing.params != clean:
-            raise JobError(409, "Another draft job for selected leads is active for this import. Wait or cancel it first.")
+        if (job_type in SELECTION_JOB_TYPES or job_type == "generate_outreach") and existing.params != clean:
+            raise JobError(409, "Another draft job with different options is active for this import. Wait or cancel it first.")
         return existing, False
-    job = BackgroundJob(job_type=job_type, batch_id=batch_id, params=clean, status=JOB_QUEUED,
+    job = BackgroundJob(workspace_id=batch.workspace_id, job_type=job_type, batch_id=batch_id,
+                        params=clean, status=JOB_QUEUED,
                         dedupe_key=key, attempts=0, max_attempts=max_attempts,
                         max_item_attempts=max_item_attempts, counts={}, cancel_requested=False,
-                        created_by=actor_label(),
-                        created_by_user_id=UUID(current_actor().user_id) if current_actor().user_id else None)
+                        created_by=actor_label(), created_by_user_id=owner_id)
     session.add(job)
     try:
         session.flush()
@@ -95,18 +119,26 @@ def enqueue(session: Session, job_type: str, batch_id: UUID, params: dict[str, A
         existing = session.scalar(select(BackgroundJob).where(BackgroundJob.dedupe_key == key))
         if existing is None:
             raise
-        if job_type in SELECTION_JOB_TYPES and existing.params != clean:
-            raise JobError(409, "Another draft job for selected leads is active for this import. Wait or cancel it first.")
+        if (job_type in SELECTION_JOB_TYPES or job_type == "generate_outreach") and existing.params != clean:
+            raise JobError(409, "Another draft job with different options is active for this import. Wait or cancel it first.")
         return existing, False
     _event(session, job, "job_enqueued", params=clean)
     return job, True
 
 
-def _claimable(now: datetime):
-    return or_(
+def _claimable(now: datetime, job_id: UUID | None):
+    available = or_(
         BackgroundJob.status == JOB_QUEUED,
         and_(BackgroundJob.status == JOB_RUNNING, BackgroundJob.lease_expires_at < now),
     )
+    if job_id is not None:
+        # Direct, by-ID recovery may close an old job as failed. The runner
+        # independently validates ownership before executing any handler.
+        return and_(available, BackgroundJob.id == job_id)
+    # Poll across users, but never take over pre-isolation imports or jobs
+    # whose recorded requester does not own the assigned workspace.
+    return and_(available, BackgroundJob.workspace_id != ARCHIVE,
+                BackgroundJob.created_by_user_id == BackgroundJob.workspace_id)
 
 
 def claim_next(session: Session, worker_id: str, lease_seconds: float, *, clock: Clock = utcnow,
@@ -116,9 +148,8 @@ def claim_next(session: Session, worker_id: str, lease_seconds: float, *, clock:
     claimed more than `max_attempts` times fails as a crash loop."""
     while True:
         now = clock()
-        query = select(BackgroundJob.id, BackgroundJob.status, BackgroundJob.lease_owner).where(_claimable(now))
-        if job_id is not None:
-            query = query.where(BackgroundJob.id == job_id)
+        claimable = _claimable(now, job_id)
+        query = select(BackgroundJob.id, BackgroundJob.status, BackgroundJob.lease_owner).where(claimable)
         candidates = session.execute(query.order_by(BackgroundJob.created_at, BackgroundJob.id).limit(10)).all()
         session.rollback()
         if not candidates:
@@ -126,7 +157,7 @@ def claim_next(session: Session, worker_id: str, lease_seconds: float, *, clock:
         for cid, previous_status, previous_owner in candidates:
             result = session.execute(
                 update(BackgroundJob)
-                .where(BackgroundJob.id == cid, _claimable(now))
+                .where(BackgroundJob.id == cid, claimable)
                 .values(status=JOB_RUNNING, lease_owner=worker_id,
                         lease_expires_at=now + timedelta(seconds=lease_seconds), heartbeat_at=now,
                         attempts=BackgroundJob.attempts + 1)

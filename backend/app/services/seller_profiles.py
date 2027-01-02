@@ -79,6 +79,10 @@ class DemoAcknowledgementRequired(ValueError):
 
 
 def profile_content_hash(profile: dict) -> str:
+    # A cleared optional signature has the same identity as a pre-signature
+    # revision. A supplied signature is part of the reviewed seller content.
+    if "signature" in profile and not profile["signature"]:
+        profile = {key: value for key, value in profile.items() if key != "signature"}
     canonical = json.dumps(profile, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode()).hexdigest()
 

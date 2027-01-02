@@ -3,9 +3,8 @@
 `authenticate` is installed as an application-level dependency (app/main.py),
 so every route -- including any added later -- requires a live session
 unless its path is listed in PUBLIC_PATHS. State-changing methods also need
-the session's CSRF token (header X-CSRF-Token) and the `operator` role;
-`viewer` accounts are read-only, and `guest` accounts may change data only
-while the server is guest-safe (no Slack webhook, no paid per-request AI API).
+the session's CSRF token (header X-CSRF-Token). Viewers are read-only.
+Guests may only practice the approved workflow in their own sample workspace.
 Sign-up, email verification and guest access are public but share login's
 protections: JSON only, an allowed Origin, a bounded body, peer throttling. The authenticated user becomes the actor
 recorded in labels and on every WorkflowEvent (app/core/actor.py).
@@ -13,9 +12,10 @@ recorded in labels and on every WorkflowEvent (app/core/actor.py).
 from __future__ import annotations
 
 import hmac
+from uuid import UUID
 from collections.abc import AsyncIterator
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
@@ -33,6 +33,25 @@ COOKIE_NAME = "gtmflow_session"
 CSRF_HEADER = "X-CSRF-Token"
 PUBLIC_PATHS = frozenset({"/health", "/api/health", "/api/auth/options", *ACCOUNT_POST_PATHS})
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+# Match FastAPI's resolved path templates. A new write endpoint gets no
+# guest access until it is explicitly approved for the sample workspace.
+GUEST_POST_ROUTES = frozenset({
+    "/api/demo/reset",
+    "/api/assistant/plan",
+    "/api/scoring/recalculate",
+    "/api/batches/{batch_id}/fit-score",
+    "/api/batches/{batch_id}/jobs",
+    "/api/batches/{batch_id}/push-hot",
+    "/api/jobs/{job_id}/cancel",
+    "/api/leads/{lead_id}/activity",
+    "/api/leads/{lead_id}/fit-score",
+    "/api/leads/{lead_id}/generate-summary",
+    "/api/leads/{lead_id}/generate-outreach",
+    "/api/leads/{lead_id}/ai-outputs/{output_id}/revisions",
+    "/api/leads/{lead_id}/approve-outreach",
+    "/api/leads/{lead_id}/reject-outreach",
+    "/api/leads/{lead_id}/push",
+})
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -58,6 +77,10 @@ class VerifyRequest(BaseModel):
     code: str = Field(min_length=6, max_length=6, pattern=r"^[0-9]{6}$")
 
 
+class ResetPasswordRequest(VerifyRequest):
+    password: str = Field(min_length=1, max_length=256)
+
+
 class ResendRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -71,7 +94,8 @@ class GuestRequest(BaseModel):
 class AuthOptions(BaseModel):
     self_signup: bool
     guest_access: bool
-    email_delivery: str
+    email_delivery: email_sender.DeliveryMode
+    password_recovery: bool
     guest_can_edit: bool
 
 
@@ -98,22 +122,26 @@ async def authenticate(request: Request, session: Session = Depends(get_session)
         sent = request.headers.get(CSRF_HEADER, "")
         if not hmac.compare_digest(sent.encode(), resolved.csrf_token.encode()):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Missing or invalid CSRF token.")
-        if request.url.path != "/api/auth/logout" and not _may_write(resolved.role):
-            detail = ("Guest accounts are read-only on this server (it can send real messages or call a paid AI API)."
+        if request.url.path != "/api/auth/logout" and not _may_write(resolved.role, request):
+            detail = ("Guest mode uses sample data. Sign in to your own account to use this feature."
                       if resolved.role == ROLE_GUEST else "This account is read-only (viewer role).")
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
     request.state.auth = resolved
     # Set here, in the request's own context: the endpoint (run in a thread
     # pool) inherits a copy of it.
-    context = set_actor(Actor(label=f"user:{resolved.username}", user_id=resolved.user_id, role=resolved.role))
+    context = set_actor(Actor(label=f"user:{resolved.username}", user_id=resolved.user_id, role=resolved.role,
+                              workspace_id=UUID(resolved.user_id)))
     try:
         yield
     finally:
         reset_actor(context)
 
 
-def _may_write(role: str) -> bool:
-    return role == ROLE_OPERATOR or (role == ROLE_GUEST and settings.guest_safe)
+def _may_write(role: str, request: Request) -> bool:
+    route = request.scope.get("route")
+    return role == ROLE_OPERATOR or (
+        role == ROLE_GUEST and request.method == "POST" and getattr(route, "path", None) in GUEST_POST_ROUTES
+    )
 
 
 def _set_cookie(response: Response, token: str, hours: int | None = None) -> None:
@@ -205,8 +233,52 @@ def logout(request: Request, session: Session = Depends(get_session)) -> Respons
 @router.get("/options", response_model=AuthOptions)
 def auth_options() -> AuthOptions:
     """Which sign-in paths this server offers (public; no account data)."""
-    return AuthOptions(self_signup=settings.self_signup_enabled, guest_access=settings.guest_access_enabled,
-                       email_delivery=email_sender.delivery_mode(), guest_can_edit=settings.guest_safe)
+    mode = email_sender.delivery_mode()
+    return AuthOptions(self_signup=signup_service.signup_available(), guest_access=settings.guest_access_enabled,
+                       email_delivery=mode, password_recovery=mode != "disabled", guest_can_edit=True)
+
+
+def _send_reset_code(address: str, code: str) -> None:
+    try:
+        email_sender.send_password_reset_code(address, code, signup_service.CODE_TTL_MINUTES)
+    except email_sender.EmailDeliveryError:
+        # The sender logs a sanitized error. Delivery must not disclose
+        # whether another person's address is registered.
+        return
+
+
+@router.post("/forgot-password", response_model=CodeSent, status_code=status.HTTP_202_ACCEPTED)
+def forgot_password(body: ResendRequest, request: Request, tasks: BackgroundTasks,
+                    session: Session = Depends(get_session)) -> CodeSent:
+    _require_json_from_allowed_origin(request)
+    try:
+        pending = signup_service.forgot_password(session, body.email, client_ip=_client(request))
+    except signup_service.FeatureDisabled:
+        raise HTTPException(403, "Password recovery is unavailable on this server.") from None
+    except auth_service.LoginThrottled:
+        raise _throttled() from None
+    if pending:
+        # Send after answering so SMTP latency and failures do not expose
+        # whether the mailbox belongs to a verified account.
+        tasks.add_task(_send_reset_code, *pending)
+    return CodeSent(message="If this email has a verified account, a six-digit reset code is on its way.")
+
+
+@router.post("/reset-password", response_model=CodeSent)
+def reset_password(body: ResetPasswordRequest, request: Request,
+                   session: Session = Depends(get_session)) -> CodeSent:
+    _require_json_from_allowed_origin(request)
+    try:
+        signup_service.reset_password(session, body.email, body.code, body.password, client_ip=_client(request))
+    except signup_service.FeatureDisabled:
+        raise HTTPException(403, "Password recovery is unavailable on this server.") from None
+    except auth_service.LoginThrottled:
+        raise _throttled() from None
+    except signup_service.VerificationFailed:
+        raise HTTPException(400, "That code is wrong or has expired. Request a new one.") from None
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+    return CodeSent(message="Password updated. Sign in with your new password.")
 
 
 @router.post("/register", response_model=CodeSent, status_code=status.HTTP_202_ACCEPTED)
@@ -257,6 +329,8 @@ def verify_email(body: VerifyRequest, request: Request, response: Response,
 @router.post("/guest", response_model=SessionInfo)
 def guest(body: GuestRequest, request: Request, response: Response,
           session: Session = Depends(get_session)) -> SessionInfo:
+    from app.services.guest_demo import DemoUnavailable
+
     _require_json_from_allowed_origin(request)
     try:
         user, token, row = signup_service.create_guest(session, client_ip=_client(request),
@@ -264,6 +338,9 @@ def guest(body: GuestRequest, request: Request, response: Response,
                                                        previous_token=request.cookies.get(COOKIE_NAME))
     except signup_service.FeatureDisabled:
         raise HTTPException(status_code=403, detail="Guest access is not enabled on this server.") from None
+    except DemoUnavailable:
+        session.rollback()
+        raise HTTPException(status_code=503, detail="The demo could not start. Please try again.") from None
     except auth_service.LoginThrottled:
         raise _throttled() from None
     return _started(response, user, token, row)

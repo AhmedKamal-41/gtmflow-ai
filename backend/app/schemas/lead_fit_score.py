@@ -86,6 +86,8 @@ class LeadFitScoreResponse(BaseModel):
     priority: str | None
     is_current: bool
     explanation: str
+    strongest_match: str | None
+    missing_fields: list[str]
     summary: CriteriaSummary
     criteria: list[FitCriterionRead]
     # CURRENT readiness/eligibility, recomputed on every read.

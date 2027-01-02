@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_serializer, model_validator
 
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
@@ -72,10 +72,25 @@ class SellerProfileContent(BaseModel):
     product_name: Name
     value_proposition: str = Field(min_length=1, max_length=2000)
     target_customer: str = Field(min_length=1, max_length=3000)
+    signature: str | None = Field(default=None, max_length=500)
     capabilities: list[ShortText] = Field(default_factory=list, max_length=12)
     proof_points: list[ProofPoint] = Field(default_factory=list, max_length=12)
     exclusions: list[ShortText] = Field(default_factory=list, max_length=12)
     target_preferences: TargetPreferences = Field(default_factory=TargetPreferences)
+
+    @field_validator("signature")
+    @classmethod
+    def normalize_signature(cls, value: str | None) -> str | None:
+        return value.replace("\r\n", "\n").replace("\r", "\n") if value else None
+
+    @model_serializer(mode="wrap")
+    def serialize_profile(self, handler):
+        # Old seller revisions and demo snapshots omit the key entirely.
+        # Keep other nulls, such as open-ended employee ranges, intact.
+        data = handler(self)
+        if not self.signature:
+            data.pop("signature", None)
+        return data
 
 
 class SellerProfileCreate(BaseModel):

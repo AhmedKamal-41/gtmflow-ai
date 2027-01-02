@@ -1,5 +1,7 @@
 # GTMFlow AI: the complete project record
 
+> **Historical engineering snapshot.** For the current [live demo](https://gtmflow-ai-production.up.railway.app), private workspaces, feature limits and deployment instructions, use the [README](README.md) and [release guide](docs/deployment.md). Deployment and setup statements below refer to the original snapshot.
+
 Everything about GTMFlow from A to Z: what it does, how every part works, how the data was
 built, how the model was trained and judged, how it is tested, what it cost, and every number
 measured along the way.

@@ -17,7 +17,7 @@ from app.services.pagination import pagination_params
 
 router = APIRouter(prefix="/api", tags=["workspace"])
 
-Stage = Literal["needs_score", "needs_draft", "to_review", "outdated", "rejected", "approved", "sent"]
+Stage = Literal["needs_score", "needs_draft", "to_review", "outdated", "rejected", "approved", "simulated", "sent"]
 
 
 class InboxItem(BaseModel):
@@ -28,6 +28,7 @@ class InboxItem(BaseModel):
     industry: str | None
     batch_id: UUID
     batch_name: str | None
+    batch_created_at: datetime
     # Current ranking against the active seller profile's target customers.
     # priority None with a band = "needs data"; no band = not ranked (yet,
     # or only against earlier target preferences: ranking_outdated).
@@ -36,9 +37,12 @@ class InboxItem(BaseModel):
     band: str | None
     evidence_coverage_pct: float | None
     ranking_reason: str | None
+    strongest_match: str | None
+    missing_fields: list[str]
     ranking_outdated: bool
     stage: Stage
     delivery_unknown: bool
+    delivery_mode: Literal["mock", "real"] | None
     draft_model: str | None
     blocked: bool
     updated_at: datetime
@@ -60,6 +64,8 @@ class InboxPage(BaseModel):
 
 
 class AIStatus(BaseModel):
+    model: str
+    fallback_active: bool
     mode: Literal["mock", "fine_tuned", "openai", "unavailable"]
     label: str
     detail: str
@@ -75,14 +81,17 @@ def get_inbox(
     stage: Stage | None = None,
     priority: Literal["Hot", "Warm", "Cold", "needs_data"] | None = None,
     q: str | None = Query(None, max_length=100),
+    actionable: bool = False,
+    batch_id: UUID | None = None,
     pagination: tuple[int, int] = Depends(pagination_params),
     session: Session = Depends(get_session),
 ) -> dict:
     """Every lead with its current ranking and workflow stage, Hot first.
     Stages: needs_score, needs_draft, to_review, outdated, rejected,
-    approved, sent. `ranking.state` says whether leads can be ranked."""
+    approved, simulated, sent. `ranking.state` says whether leads can be ranked."""
     limit, offset = pagination
-    return query_inbox(session, stage=stage, priority=priority, q=q, limit=limit, offset=offset)
+    return query_inbox(session, stage=stage, priority=priority, q=q, limit=limit, offset=offset,
+                       actionable=actionable, batch_id=batch_id)
 
 
 @router.get("/ai/status", response_model=AIStatus)

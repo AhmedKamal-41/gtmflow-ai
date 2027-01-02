@@ -20,7 +20,7 @@ from app.core.database import Base
 
 ROLE_OPERATOR = "operator"  # every read and action
 ROLE_VIEWER = "viewer"      # read-only
-ROLE_GUEST = "guest"        # operator actions only while the server is mock-only
+ROLE_GUEST = "guest"        # sample workspace, local generators and simulated delivery
 ROLES = (ROLE_OPERATOR, ROLE_VIEWER)  # roles the CLI and sign-up may grant
 
 CREATED_VIA_SIGNUP = "signup"

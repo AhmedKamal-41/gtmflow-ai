@@ -11,6 +11,7 @@ from __future__ import annotations
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import event
 
@@ -20,6 +21,7 @@ class Actor:
     label: str          # "user:<username>", "job:user:<username>", "cli:<name>", ...
     user_id: str | None = None
     role: str | None = None
+    workspace_id: UUID | None = None
 
 
 SYSTEM = Actor(label="system")

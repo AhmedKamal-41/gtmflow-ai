@@ -171,4 +171,5 @@ def test_payload_never_leaks_webhook_url_or_secret_markers() -> None:
 
 def test_build_lead_url_uses_template() -> None:
     lid = uuid4()
-    assert build_lead_url(lid) == f"http://localhost:3000/leads/{lid}"
+    assert build_lead_url(lid) is None
+    assert build_lead_url(lid, "https://app.example.com/") == f"https://app.example.com/leads/{lid}"

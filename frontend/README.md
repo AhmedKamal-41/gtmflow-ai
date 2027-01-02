@@ -6,7 +6,7 @@ Next.js 15, TypeScript and Tailwind. Use **Node 24** (verified locally with
 ## Local mock startup
 
 Start the database, API, operator account and worker using the
-[release startup commands](../docs/engineering-log/phase12-release-handoff.md#6-exact-startup-commands-local-mock-mode).
+[local setup](../README.md#local-setup).
 Then, from this directory:
 
 ```bash
@@ -40,12 +40,11 @@ Sign-out clears the UI only after revocation is confirmed (or the server says
 the session expired). A failed request keeps the session visible and shows a
 retry message. Delayed responses cannot restore stale state. Viewers can read
 but receive 403 on actions. When the server enables them, `/login` also offers
-"Create an account" (confirmed with an emailed 6-digit code) and "Continue as
-guest"; the page asks `GET /api/auth/options` which to show.
+"Create an account" (confirmed with an emailed 6-digit code) and "Try the demo" and password recovery; the page asks `GET /api/auth/options` which to show.
 
 ## Pages
 
-The app is built around a sales rep's day; a sidebar links the five sections.
+The app is built around a sales rep's day; the sidebar links the main workflows.
 
 | Route | Purpose |
 |---|---|
@@ -53,8 +52,9 @@ The app is built around a sales rep's day; a sidebar links the five sections.
 | `/` | **Today**: what needs attention, first-run setup, drafting-model status |
 | `/leads` | **Leads**: every lead ranked Hot first, with stage tabs, search and priority filter |
 | `/leads/[leadId]` | Lead workspace: grounded draft, exact-draft review, flag acknowledgement, sending and delivery history; technical details collapsed |
-| `/imports` | **Imports**: CSV upload (scored on import), sample data, past imports |
+| `/imports` | **Imports**: CSV preview, column mapping, deduplication and past imports |
 | `/batches/[batchId]` | One import: its leads, background jobs and optional scoring details |
+| `/assistant` | Shortlist eligible leads from one import |
 | `/metrics` | **Insights**: cohort approval, delivery outcomes and mock-versus-real breakdown |
 | `/settings` | **Settings**: drafting model status, what you sell, account |
 | `/seller-profile` | Versioned seller profile and explicit activation |
@@ -73,12 +73,4 @@ npm run build
 npm audit
 ```
 
-The CPU-heavy history-pagination test retains all assertions and has a
-20-second limit. The PostCSS override stays within major 8; see the
-[dependency review](../docs/dependency-security.md). The release workflow also
-exercises this production frontend's API proxy with a worker and isolated
-PostgreSQL. Current results are in the release handoff.
-
-The screenshots in `docs/screenshots/` are historical captures. Mock operation
-is distinct from AI-evaluated model results and the completed temporary GPU
-acceptance run; no persistent model host or deployment exists.
+See the [release runbook](../docs/deployment.md) for the isolated PostgreSQL and production build checks. The [live demo](https://gtmflow-ai-production.up.railway.app) provides an interactive view. Images in `docs/screenshots/` are historical captures.

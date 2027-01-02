@@ -579,6 +579,40 @@ def summarize_criteria(criteria: list[dict[str, Any]]) -> dict[str, list[str]]:
     return out
 
 
+def ranking_explanation(criteria: list[dict[str, Any]], band: str | None) -> dict[str, Any]:
+    """Explain the highest earned contribution and the gaps in the current profile.
+
+    Use the targets that actually matched. Never copy free-text notes into
+    the inbox or report an out-of-target value as missing information.
+    """
+    if band not in BANDS:
+        return {"strongest_match": None, "missing_fields": []}
+    missing = []
+    candidates = []
+    for criterion in criteria:
+        name = criterion.get("name")
+        if name not in LABELS or not criterion.get("active"):
+            continue
+        if criterion.get("result") == RESULT_UNKNOWN:
+            missing.append("Notes or description" if name == CRITERION_KEYWORDS else LABELS[name])
+        elif criterion.get("result") in (RESULT_MATCH, RESULT_PARTIAL) and criterion.get("matched_targets"):
+            candidates.append(criterion)
+    strongest = None
+    if candidates:
+        best = max(candidates, key=lambda criterion: criterion["points"])
+        name = best["name"]
+        # A more specific matching phrase is more informative when several matched.
+        target = max(best["matched_targets"], key=len)
+        if name == CRITERION_KEYWORDS:
+            strongest = f"Notes or description mention “{target}”"
+        elif name == CRITERION_SIZE:
+            verb = "partly overlaps" if best["result"] == RESULT_PARTIAL else "matches"
+            strongest = f"Company size {verb} {target} employees"
+        else:
+            strongest = f"{LABELS[name]} matches {target}"
+    return {"strongest_match": strongest, "missing_fields": missing}
+
+
 def explain(criteria: list[dict[str, Any]], band: str) -> str:
     """One sentence for Slack and lists: what matched, what did not, what is missing."""
     s = summarize_criteria(criteria)
@@ -687,6 +721,7 @@ GAP_SELLER_PROFILE_DEMO = "seller_profile_is_demonstration"
 GAP_DRAFT_NOT_FROM_ACTIVE_PROFILE = "draft_not_from_active_seller_profile"
 # Phase 6: an approval only authorizes the exact content and inputs it saw.
 GAP_DRAFT_INPUTS_CHANGED = "draft_inputs_changed_since_generation"
+GAP_UNRESOLVED_PLACEHOLDER = "unresolved_placeholder"
 GAP_APPROVAL_WITHOUT_CONTENT_IDENTITY = "approval_does_not_identify_content"
 
 SELLER_STATE_NONE = "none"
@@ -697,6 +732,7 @@ READY = "ready"
 NOT_READY = "not_ready"
 
 _GAP_EXPLANATIONS: dict[str, str] = {
+    GAP_UNRESOLVED_PLACEHOLDER: "Replace all placeholders and save a new revision before approval.",
     GAP_NO_SELLER_PROFILE: (
         "No seller profile revision is active. Outreach generation needs an "
         "explicitly activated, reviewed revision."

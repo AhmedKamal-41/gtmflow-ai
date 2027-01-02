@@ -53,12 +53,23 @@ class AssistantStep(BaseModel):
     duration_ms: int
 
 
+class AssistantFilters(BaseModel):
+    priority: Literal["Hot", "Warm", "Cold"] | None = None
+    industry: str | None = None
+    location: str | None = None
+    company_name: str | None = None
+    max_leads: int
+
+
 class AssistantResult(BaseModel):
     run_id: UUID
     batch_id: UUID
     mode: Literal["mock", "openai"]
     model: str
-    status: Literal["proposed", "no_matches", "stopped"]
+    matched_filters: AssistantFilters
+    eligible_count: int
+    matched_count: int
+    status: Literal["proposed", "no_matches", "stopped", "clarification_required"]
     message: str
     leads: list[AssistantLead]
     steps: list[AssistantStep]

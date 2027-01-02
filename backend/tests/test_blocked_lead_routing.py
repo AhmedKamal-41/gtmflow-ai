@@ -200,10 +200,11 @@ def test_batch_push_mixes_blocked_and_deliverable_leads(
         "/api/batches/upload", files=files, data={"batch_name": "mixed-blocked"}
     ).json()
     rank_batch(client, up['batch_id'])
-    # Delivery needs a current approval of the exact draft (Phase 6); the
-    # blocked lead is approved too, to prove approval can't unblock it.
     for lead in client.get(f"/api/leads?batch_id={up['batch_id']}").json()["items"]:
-        approve_current_draft(client, lead["id"])
+        if lead["status"] == "do_not_contact":
+            assert client.post(f"/api/leads/{lead['id']}/generate-outreach").status_code == 409
+        else:
+            approve_current_draft(client, lead["id"])
 
     response = client.post(
         f"/api/batches/{up['batch_id']}/push-hot",

@@ -1,55 +1,27 @@
 # Current architecture
 
-Phase 12, single workspace. PostgreSQL is the migration-tested database;
-SQLite supports tests and disposable local mock demonstrations.
+GTMFlow serves private, single-owner workspaces. [Technical diagrams and model evidence](technical-reference.md) complement the [release guide](deployment.md).
 
-| Component | Responsibility and boundary |
+| Component | Responsibilities |
 |---|---|
-| Next.js | Sign-in, lead/batch pages, seller activation, review, jobs, delivery resolution and metrics. Relative `/api` requests use the same-origin proxy. UI visibility never authorizes an action. |
-| FastAPI | Application-wide session, role and CSRF enforcement. Only health and login are public. Documentation routes also require authentication. Thin routers call services. |
-| Auth service | CLI-created operator/viewer accounts, scrypt, atomic account lockout, shared peer throttling and revocable sessions stored as token hashes. No registration or multi-tenancy. |
-| Domain services | Grounding, scoring, revisions, exact-draft approval gates, dispatch and metrics. Writes retain audit events and authenticated actors. |
-| PostgreSQL | Provenance, seller revisions, outputs/reviews, audit history, users/sessions, durable jobs and Slack claims. 13 Alembic revisions; migrations are explicit. |
-| Worker | Fenced leases, completed-item commits, crash recovery and cancellation. The enqueueing user's ID follows job events. No extra queue dependency. |
-| AIClient | Deterministic mock by default; opt-in OpenAI or pinned LoRA server. Grounding/output checks apply to all providers. |
-| Slack adapter | Mock with no webhook configured. Claims before dispatch; repeats replay, unknown outcomes need an operator decision. |
+| Next.js | Account entry, Today, leads, imports, assistant, review, jobs and Insights. The same-origin proxy forwards relative API paths. |
+| FastAPI | Session, CSRF and role enforcement. Health, account entry and account options are public. Documentation and business routes require a session. |
+| Account service | Password hashing, login throttling, verified registration, account recovery and revocable sessions. A fresh guest account receives isolated sample data. |
+| Domain services | Target-based ranking, contact holds, immutable draft revisions, operational reviews and delivery claims. |
+| PostgreSQL | Account and session identities, scoped business records, seller revisions, workflow events, durable work queue and Slack history. SQLite supports isolated tests. |
+| Worker | Claims scoped work, restores the owner's current role and workspace, commits completed items and takes over expired leases. Unassigned archive jobs stay out of polling. |
+| Integrations | Opt-in account mail, hosted generation and planning, confirmed single-lead Slack handoffs. Guests use local templates and simulated Slack. |
 
-## Request and audit boundaries
+## Identity and access
 
-The server resolves an HttpOnly session cookie before accessing application
-data. Writes need an operator and CSRF header. Browser login needs JSON and an
-allowed Origin. Passwords and raw tokens never enter audit records. New events
-receive an authoritative actor label and, for a user request or its job, a
-stable user UUID. Historical unauthenticated labels remain intact.
+The server resolves an HttpOnly cookie. Authenticated writes require the session CSRF token. Roles limit actions inside the current workspace. A viewer has read access to their own records. A guest can exercise only sample workflows. A private operator can maintain contacts, profiles and approvals. CLI maintenance runs with administrative access.
 
-A viewer can read all workspace data; an operator can perform all workspace
-actions. CLI access is administrative. Revoking a session stops later requests;
-it does not automatically cancel jobs already authorized and queued. An
-operator can cancel those jobs.
+The authenticated account UUID sets the workspace scope for requests and authorized jobs. Earlier shared business rows are assigned to a separate archive during [migration](workspace-migration.md). Revoking an interactive session ends later requests. Already authorized jobs have their own lifecycle and can be cancelled.
 
-## Workflow invariants
+## Workflow boundaries
 
-- Versioned company fit is not evidence of purchase intent.
-- Outreach requires an activated seller revision and allowed fact/claim IDs.
-  Unknowns stay explicit.
-- Delivery requires an applicable exact-draft approval, current inputs/seller
-  revision and acknowledgement of current quality flags.
-- Blocked leads and incomplete imports stay ineligible. Force/redeliver does
-  not bypass these gates.
-- A claim permits at most one dispatch. Slack does not offer exactly-once
-  delivery: a wrong manual “not delivered” resolution can still duplicate it.
-- Approval metrics count each operational draft by its latest decision;
-  training annotation is excluded. Mock and real activity stay separate.
-
-## Verification and deployment boundary
-
-The release workflow installs locked dependencies, runs complete SQLite and
-PostgreSQL suites, and verifies the production frontend/API/worker with
-synthetic data and mocks. The harness checks preservation through migration
-upgrade/downgrade/re-upgrade and model/schema parity on fresh PostgreSQL. It
-refuses a populated target database.
-
-Hosting, TLS/proxy configuration, backups, production secrets and persistent
-model serving remain deployment work. Original database recovery is separate.
-See the [Phase 12 handoff](engineering-log/phase12-release-handoff.md) for commands and
-results, and the [AI workflow](ai-workflow.md) for model evidence.
+- CSV checkpoints commit with their corresponding lead changes. Matching contact holds survive reimport.
+- Ranking reads the latest result under current target preferences. The inbox filters, sorts and paginates in SQL. Exact draft freshness checks rebuild input hashes in groups.
+- New and edited drafts require review. Delivery validates current inputs, seller, approval and contact eligibility. A real Slack send also requires a current preview.
+- Worker claims and delivery claims are distinct. Taking over a job does not grant permission to repeat an uncertain Slack post.
+- [Metrics](metrics.md) distinguish current leads, draft history, real deliveries, simulations and manually recorded outcomes.

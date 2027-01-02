@@ -79,6 +79,7 @@ describe("seller profile drafts", () => {
     fireEvent.change(screen.getByLabelText("Product or service"), { target: { value: "Queue tool" } });
     fireEvent.change(screen.getByLabelText(/^Value proposition/), { target: { value: "Organizes requests." } });
     fireEvent.change(screen.getByLabelText(/^Target customers/), { target: { value: "US medical practices" } });
+    fireEvent.click(screen.getByText("Advanced settings"));
     fireEvent.change(screen.getByLabelText(/^Capabilities/), { target: { value: "Shared queue\n\nRequest assignment" } });
     fireEvent.click(screen.getByRole("button", { name: "Add proof point" }));
     fireEvent.change(screen.getByLabelText("Claim 1"), { target: { value: "Supports assignment" } });

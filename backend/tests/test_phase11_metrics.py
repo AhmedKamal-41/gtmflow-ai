@@ -129,3 +129,30 @@ def test_an_all_mock_database_says_so(client):
     m = _metrics(client)
     assert m["data_mode"] == "mock_only" and m["real_messages_delivered"] == 0 and m["mock_messages_delivered"] == 1
     _consistent(m)
+
+
+def test_six_simulations_are_neither_sends_nor_manual_contacts(client, db_session):
+    for i in range(6):
+        lead = client.post("/api/leads", json={
+            "company_name": f"Clinic {i}", "industry": "Healthcare", "contact_title": "Practice Manager",
+            "company_size": "120", "contact_email": f"manager{i}@example.com",
+        }).json()
+        draft = approve_current_draft(client, lead["id"])
+        result = client.post(f"/api/leads/{lead['id']}/push", json={"integration_type": "slack"})
+        assert result.status_code == 200 and result.json()["status"] == "mock_success"
+    stats = _metrics(client)
+    assert stats["mock_messages_delivered"] == stats["lead_counts"]["simulated"] == 6
+    assert stats["real_messages_delivered"] == stats["lead_counts"]["sent"] == stats["lead_counts"]["contacted"] == 0
+    assert client.get("/api/inbox?stage=simulated").json()["total"] == 6
+    assert client.get("/api/inbox?stage=sent").json()["total"] == 0
+    # A second simulation of the exact same approval is another attempt,
+    # but it must never inflate lead counts.
+    db_session.add(IntegrationPush(
+        lead_id=UUID(lead["id"]), integration_type="slack", status="mock_success", delivery_mode="mock",
+        payload={}, approved_output_id=UUID(draft["id"]), approved_content_hash=draft["content_hash"],
+    ))
+    db_session.commit()
+    refreshed = _metrics(client)
+    assert refreshed["mock_messages_delivered"] == 7
+    assert refreshed["lead_counts"]["simulated"] == 6
+    assert client.get("/api/inbox").json()["counts"]["simulated"] == 6

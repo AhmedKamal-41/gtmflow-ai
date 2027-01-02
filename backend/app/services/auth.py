@@ -33,7 +33,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.actor import Actor, reset_actor, set_actor
-from app.models.auth import CREATED_VIA_SIGNUP, ROLES, LoginThrottle, User, UserSession
+from app.models.auth import CREATED_VIA_GUEST, CREATED_VIA_SIGNUP, ROLE_GUEST, ROLES, LoginThrottle, User, UserSession
 from app.models.workflow_event import WorkflowEvent
 
 MIN_PASSWORD_LENGTH = 12
@@ -278,11 +278,21 @@ def resolve(session: Session, token: str | None) -> ResolvedSession | None:
         return None
     now = _now()
     user = row.user
-    if (not user.is_active or _aware(row.expires_at) <= now
+    if (not user.id.int or not user.is_active or _aware(row.expires_at) <= now
             or (user.created_via == CREATED_VIA_SIGNUP and user.email_verified_at is None)
             or now - _aware(row.last_seen_at) > timedelta(minutes=settings.session_idle_minutes)
             or _aware(row.created_at) < _aware(user.password_changed_at)):
         return None
+    if user.role == ROLE_GUEST or user.created_via == CREATED_VIA_GUEST:
+        # Sessions created before 0016 pointed at the shared demonstration.
+        # Only the atomic new-guest flow creates this private provisioning
+        # marker. Do not adopt shared records or lazily seed old sessions.
+        if user.role != ROLE_GUEST or user.created_via != CREATED_VIA_GUEST:
+            return None
+        if session.scalar(select(WorkflowEvent.id).where(
+            WorkflowEvent.workspace_id == user.id, WorkflowEvent.event_type == "guest_demo_prepared",
+        ).limit(1)) is None:
+            return None
     if now - _aware(row.last_seen_at) > timedelta(seconds=LAST_SEEN_WRITE_SECONDS):
         session.execute(update(UserSession).where(UserSession.id == row.id).values(last_seen_at=now)
                         .execution_options(synchronize_session=False))

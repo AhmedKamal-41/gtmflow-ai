@@ -1,53 +1,42 @@
-"""The rep's lead inbox: every lead with its priority and workflow stage.
+"""Database-backed inbox for all visible leads in the current workspace.
 
-Priority is the lead's current ranking against the active seller profile's
-target customers (app/services/fit_queries.py): Hot / Warm / Cold, or
-"needs data" (`priority` None with a score) when too little of the lead's
-record could be compared. A lead ranked only against earlier target
-preferences is `ranking_outdated` and has no priority until ranked again.
-
-Stages, in workflow order:
-* needs_score  -- no current ranking (never ranked, or outdated)
-* needs_draft  -- scored, no outreach draft
-* to_review    -- the current draft awaits a decision and is still current
-* outdated     -- the draft's inputs changed (company facts, fit, seller
-                  profile), so approving or sending it would be refused
-* rejected     -- the current draft was rejected
-* approved     -- approved, the approval authorizes delivery, not yet sent
-* sent         -- a Slack delivery succeeded for this lead (real or mock)
-`delivery_unknown` marks a lead whose latest delivery outcome is unknown and
-needs an operator decision.
-
-The draft state comes from review_states() -- the same function the lead
-page and delivery use -- so the list never offers "ready to send" for a
-lead that dispatch would refuse. The whole workspace is ranked in memory,
-so this is bounded to MAX_LEADS (a single team's working set).
+Review applicability depends on rebuilding the grounded AI input and content
+hashes in Python. Only leads with operational drafts need that check. We
+stream those in bounded groups, then use their exact review decisions in SQL
+alongside the live score, delivery and contact states. All filtering,
+counting, sorting and pagination happens in the database.
 """
 from __future__ import annotations
 
+import json
+from collections import defaultdict
+from dataclasses import dataclass, field
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import Uuid, and_, any_, case, func, literal, or_, select, true
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Session
 
-from app.models.integration_push import PUSH_MOCK_SUCCESS, PUSH_SUCCESS, IntegrationPush
-from app.models.lead import Lead
-from app.models.lead_batch import LeadBatch
+from app.models import AIOutput, IntegrationPush, Lead, LeadBatch, LeadFitScore, WorkflowEvent
+from app.models.integration_push import PUSH_MOCK_SUCCESS, PUSH_PENDING, PUSH_SUCCESS, PUSH_UNKNOWN
 from app.models.lead import DISQUALIFIED_STATUSES
-from app.models.lead_fit_score import LeadFitScore
+from app.models.lead_batch import INCOMPLETE_BATCH_STATUSES
 from app.scoring import fit
 from app.services import fit_queries
-from app.services.draft_review import STATUS_APPROVED, STATUS_PENDING, STATUS_REJECTED, review_states
+from app.services.draft_review import (
+    STATUS_PENDING, STATUS_REJECTED, operational_outreach_clause, review_states,
+)
 
-MAX_LEADS = 5000
-STAGES = ("needs_score", "needs_draft", "to_review", "outdated", "rejected", "approved", "sent")
+STAGES = ("needs_score", "needs_draft", "to_review", "outdated", "rejected", "approved", "simulated", "sent")
+ACTIONABLE_STAGES = ("needs_score", "needs_draft", "to_review", "outdated", "approved")
 STALE_DRAFT_BLOCKERS = frozenset({fit.GAP_DRAFT_INPUTS_CHANGED, fit.GAP_DRAFT_NOT_FROM_ACTIVE_PROFILE,
                                   fit.GAP_APPROVAL_WITHOUT_CONTENT_IDENTITY})
 PRIORITY_ORDER = {"Hot": 0, "Warm": 1, "Cold": 2, None: 3}
+_REVIEW_PAGE = 400
 
 
 def ranking_sort_key(priority: str | None, score: int | None, has_ranking: bool) -> tuple[int, int]:
-    """Hot, Warm, Cold, then "needs data", then unranked; higher score first."""
+    """Hot, Warm, Cold, then needs data, then unranked. Higher score first."""
     tier = PRIORITY_ORDER[priority] if priority else (3 if has_ranking else 4)
     return tier, -(score if score is not None else -1)
 
@@ -59,94 +48,214 @@ def ranking_fields(row: LeadFitScore | None) -> dict:
         "band": row.band if row else None,
         "evidence_coverage_pct": row.evidence_coverage_pct if row else None,
         "ranking_reason": fit.explain(row.criteria, row.band) if row else None,
+        **fit.ranking_explanation(row.criteria if row else [], row.band if row else None),
     }
 
 
-def _push_summary(session: Session, lead_ids: list[UUID]) -> tuple[set[UUID], set[UUID]]:
-    """(leads with a successful delivery, leads whose latest delivery is unknown)."""
-    if not lead_ids:
-        return set(), set()
-    delivered = set(session.scalars(select(IntegrationPush.lead_id).where(
-        IntegrationPush.lead_id.in_(lead_ids), IntegrationPush.status.in_((PUSH_SUCCESS, PUSH_MOCK_SUCCESS)))))
-    rn = func.row_number().over(partition_by=IntegrationPush.lead_id,
-                                order_by=(IntegrationPush.created_at.desc(), IntegrationPush.id.desc())).label("rn")
-    ranked = select(IntegrationPush.lead_id, IntegrationPush.status, rn).where(
-        IntegrationPush.lead_id.in_(lead_ids)).subquery()
-    unknown = set(session.scalars(select(ranked.c.lead_id).where(ranked.c.rn == 1, ranked.c.status == "unknown")))
-    return delivered, unknown
+@dataclass
+class _DraftIndex:
+    stages: dict[str, list[UUID]] = field(default_factory=lambda: defaultdict(list))
+    models: dict[UUID, str | None] = field(default_factory=dict)
+    deliveries: dict[UUID, str] = field(default_factory=dict)
+
+
+def _draft_index(session: Session) -> _DraftIndex:
+    index = _DraftIndex()
+    with_draft = select(AIOutput.lead_id).where(operational_outreach_clause())
+    stmt = (select(Lead).where(Lead.id.in_(with_draft)).order_by(Lead.id)
+            .execution_options(yield_per=_REVIEW_PAGE))
+    for leads in session.scalars(stmt).partitions():
+        states = review_states(session, leads)
+        approved = [s.draft.id for s in states.values() if s.draft and s.approval_applicable]
+        if approved:
+            pushes = select(
+                IntegrationPush.lead_id, IntegrationPush.approved_output_id,
+                IntegrationPush.approved_content_hash, IntegrationPush.status,
+            ).where(
+                IntegrationPush.approved_output_id.in_(approved),
+                IntegrationPush.status.in_((PUSH_SUCCESS, PUSH_MOCK_SUCCESS)),
+            )
+            for lead_id, output_id, digest, status in session.execute(pushes):
+                state = states.get(lead_id)
+                if (state and state.draft and state.draft.id == output_id
+                        and state.draft_content_hash == digest):
+                    # A real delivery takes precedence over an earlier simulation.
+                    if status == PUSH_SUCCESS:
+                        index.deliveries[lead_id] = "real"
+                    else:
+                        index.deliveries.setdefault(lead_id, "mock")
+        for lead_id, state in states.items():
+            if not state.draft:
+                continue
+            index.models[lead_id] = state.draft.model_used
+            if state.status == STATUS_REJECTED:
+                stage = "rejected"
+            elif STALE_DRAFT_BLOCKERS.intersection(state.delivery_blockers):
+                stage = "outdated"
+            elif state.status == STATUS_PENDING:
+                stage = "to_review"
+            elif state.approval_applicable:
+                stage = {"real": "sent", "mock": "simulated"}.get(index.deliveries.get(lead_id), "approved")
+            else:
+                stage = "outdated"
+            index.stages[stage].append(lead_id)
+    return index
+
+
+def current_draft_counts(session: Session) -> dict[str, int]:
+    """Each active lead contributes at most one current operational draft."""
+    stages = _draft_index(session).stages
+    delivered = len(stages["sent"])
+    simulated = len(stages["simulated"])
+    return {
+        "drafted": sum(map(len, stages.values())),
+        "pending_review": len(stages["to_review"]),
+        "approved": len(stages["approved"]) + delivered + simulated,
+        "rejected": len(stages["rejected"]),
+        "outdated": len(stages["outdated"]),
+        "sent": delivered,
+        "simulated": simulated,
+    }
+
+
+def _ids(session: Session, column, ids: list[UUID]):
+    """Avoid parameter limits, even with tens of thousands of drafts."""
+    if len(ids) <= 100:
+        return column.in_(ids)
+    if session.get_bind().dialect.name == "postgresql":
+        return column == any_(literal(ids, type_=ARRAY(Uuid())))
+    values = func.json_each(json.dumps([i.hex for i in ids])).table_valued("value")
+    return column.in_(select(values.c.value))
+
+
+def _inbox_rows(session: Session, profile, drafts: _DraftIndex):
+    # Narrow window projections keep the large score criteria and delivery
+    # payload JSON out of the ordering, counting and filtering passes.
+    # Fresh imports can precede PostgreSQL autovacuum statistics. Explicit
+    # materialization prevents a window scan from rerunning once per lead.
+    scores = select(
+        LeadFitScore.id, LeadFitScore.lead_id, LeadFitScore.band, LeadFitScore.fit_score,
+        func.row_number().over(partition_by=LeadFitScore.lead_id,
+                               order_by=fit_queries.LATEST_FIT_ORDER).label("rn"),
+    ).where(fit_queries.current_version_clause(profile)).cte("scores").prefix_with("MATERIALIZED", dialect="postgresql")
+    history = select(LeadFitScore.lead_id).distinct().cte("history").prefix_with("MATERIALIZED", dialect="postgresql")
+    pushes = select(
+        IntegrationPush.lead_id, IntegrationPush.status,
+        func.row_number().over(partition_by=IntegrationPush.lead_id,
+                               order_by=(IntegrationPush.created_at.desc(), IntegrationPush.id.desc())).label("rn"),
+    ).cte("deliveries").prefix_with("MATERIALIZED", dialect="postgresql")
+    stage = case(
+        *((_ids(session, Lead.id, ids), name) for name, ids in drafts.stages.items()),
+        (scores.c.id.is_not(None), "needs_draft"), else_="needs_score",
+    )
+    return (
+        select(
+            Lead.id, Lead.company_name, Lead.contact_name, Lead.contact_email, Lead.created_at, Lead.batch_id,
+            Lead.contact_title, Lead.industry, Lead.updated_at,
+            LeadBatch.name.label("batch_name"), LeadBatch.created_at.label("batch_created_at"),
+            Lead.status.in_(DISQUALIFIED_STATUSES).label("blocked"),
+            LeadBatch.status.in_(INCOMPLETE_BATCH_STATUSES).label("incomplete"),
+            scores.c.id.label("score_id"), scores.c.band, scores.c.fit_score,
+            and_(scores.c.id.is_(None), history.c.lead_id.is_not(None)).label("ranking_outdated"),
+            stage.label("stage"),
+            func.coalesce(pushes.c.status, "").label("push_status"),
+        )
+        .select_from(Lead).join(LeadBatch, LeadBatch.id == Lead.batch_id)
+        .outerjoin(scores, and_(scores.c.lead_id == Lead.id, scores.c.rn == 1))
+        .outerjoin(history, history.c.lead_id == Lead.id)
+        .outerjoin(pushes, and_(pushes.c.lead_id == Lead.id, pushes.c.rn == 1))
+        .cte("inbox")
+    )
+
+
+def _filters(rows, *, stage, priority, q, actionable, batch_id):
+    c = rows.c
+    conditions = [true()]
+    if stage:
+        conditions.append(c.stage == stage)
+    if priority:
+        band = fit.BAND_INSUFFICIENT_EVIDENCE if priority == "needs_data" else fit.BAND_BY_PRIORITY[priority]
+        conditions.append(c.band == band)
+    if batch_id is not None:
+        conditions.append(c.batch_id == batch_id)
+    needle = (q or "").strip().lower()
+    if needle:
+        conditions.append(or_(
+            func.lower(c.company_name).contains(needle, autoescape=True),
+            func.lower(c.contact_name).contains(needle, autoescape=True),
+            func.lower(c.contact_email).contains(needle, autoescape=True),
+        ))
+    if actionable:
+        contacted = select(WorkflowEvent.lead_id).where(
+            WorkflowEvent.lead_id.is_not(None),
+            WorkflowEvent.event_type.in_(("lead_contacted", "lead_replied", "lead_converted")),
+        )
+        conditions.extend((~c.blocked, ~c.incomplete, c.stage.in_(ACTIONABLE_STAGES),
+                           c.push_status.not_in((PUSH_UNKNOWN, PUSH_PENDING)), c.id.not_in(contacted)))
+    return and_(*conditions)
+
+
+def _counts(session: Session, rows, filters) -> tuple[int, dict[str, int]]:
+    c = rows.c
+    tests = {name: c.stage == name for name in STAGES}
+    tests.update(hot=c.band == fit.BAND_STRONG, needs_data=c.band == fit.BAND_INSUFFICIENT_EVIDENCE,
+                 ranking_outdated=c.ranking_outdated, delivery_unknown=c.push_status == PUSH_UNKNOWN)
+    statement = select(
+        func.count().label("all"), func.count().filter(filters).label("total"),
+        *(func.count().filter(condition).label(name) for name, condition in tests.items()),
+    ).select_from(rows)
+    counts = dict(session.execute(statement).mappings().one())
+    return counts.pop("total"), counts
+
+
+def _items(session: Session, rows, drafts: _DraftIndex, filters, limit: int | None, offset: int) -> list[dict]:
+    c = rows.c
+    tier = case({band: PRIORITY_ORDER[priority] for band, priority in fit.PRIORITY_BY_BAND.items()},
+                value=c.band, else_=4)
+    order = (tier, func.coalesce(c.fit_score, -1).desc(), func.lower(c.company_name),
+             c.created_at.desc(), c.id.desc())
+    page = session.execute(select(rows).where(filters).order_by(*order).limit(limit).offset(offset)).all()
+    score_ids = [item.score_id for item in page if item.score_id is not None]
+    scores = {}
+    if score_ids:
+        stmt = select(LeadFitScore).where(_ids(session, LeadFitScore.id, score_ids))
+        scores = {score.id: score for score in session.scalars(stmt)}
+    return [{
+        "id": item.id,
+        "company_name": item.company_name,
+        "contact_name": item.contact_name,
+        "contact_title": item.contact_title,
+        "industry": item.industry,
+        "batch_id": item.batch_id,
+        "batch_name": item.batch_name,
+        "batch_created_at": item.batch_created_at,
+        **ranking_fields(scores.get(item.score_id)),
+        "ranking_outdated": item.ranking_outdated,
+        "stage": item.stage,
+        "delivery_unknown": item.push_status == PUSH_UNKNOWN,
+        "delivery_mode": drafts.deliveries.get(item.id),
+        "draft_model": drafts.models.get(item.id),
+        "blocked": item.blocked,
+        "updated_at": item.updated_at,
+    } for item in page]
 
 
 def build_inbox(session: Session, profile=fit_queries.ACTIVE) -> list[dict]:
-    profile = fit_queries._resolve(session, profile)
-    leads = session.execute(
-        select(Lead, LeadBatch.name).join(LeadBatch, LeadBatch.id == Lead.batch_id)
-        .order_by(Lead.created_at.desc(), Lead.id.desc()).limit(MAX_LEADS)
-    ).all()
-    lead_ids = [lead.id for lead, _ in leads]
-    scores = fit_queries.latest_fit_scores_by_lead(session, lead_ids, profile)
-    unranked = [i for i in lead_ids if i not in scores]
-    outdated = set(fit_queries.latest_any_fit_scores_by_lead(session, unranked))
-    states = review_states(session, [lead for lead, _ in leads])
-    delivered, unknown = _push_summary(session, lead_ids)
-    rows = []
-    for lead, batch_name in leads:
-        score, state = scores.get(lead.id), states[lead.id]
-        draft = state.draft
-        stale = bool(STALE_DRAFT_BLOCKERS.intersection(state.delivery_blockers))
-        if draft is None:
-            stage = "sent" if lead.id in delivered else "needs_draft" if score is not None else "needs_score"
-        elif state.status == STATUS_REJECTED:
-            stage = "rejected"
-        elif state.status == STATUS_APPROVED and lead.id in delivered:
-            stage = "sent"
-        elif stale:
-            stage = "outdated"
-        elif state.status == STATUS_PENDING:
-            stage = "to_review"
-        else:
-            stage = "approved" if state.approval_applicable else "outdated"
-        rows.append({
-            "id": lead.id,
-            "company_name": lead.company_name,
-            "contact_name": lead.contact_name,
-            "contact_title": lead.contact_title,
-            "industry": lead.industry,
-            "batch_id": lead.batch_id,
-            "batch_name": batch_name,
-            **ranking_fields(score),
-            "ranking_outdated": lead.id in outdated,
-            "stage": stage,
-            "delivery_unknown": lead.id in unknown,
-            "draft_model": draft.model_used if draft else None,
-            "blocked": lead.status in DISQUALIFIED_STATUSES,
-            "updated_at": lead.updated_at,
-        })
-    rows.sort(key=lambda r: (*ranking_sort_key(r["priority"], r["score"], r["band"] is not None),
-                             r["company_name"].lower()))
-    return rows
+    """Compatibility for callers that explicitly request the full working set."""
+    drafts = _draft_index(session)
+    rows = _inbox_rows(session, fit_queries._resolve(session, profile), drafts)
+    return _items(session, rows, drafts, true(), None, 0)
 
 
 def query_inbox(session: Session, *, stage: str | None, priority: str | None, q: str | None,
-                limit: int, offset: int) -> dict:
+                limit: int, offset: int, actionable: bool = False, batch_id: UUID | None = None) -> dict:
     profile = fit_queries.current_ranking_profile(session)
-    rows = build_inbox(session, profile)
-    counts = {name: 0 for name in STAGES}
-    for row in rows:
-        counts[row["stage"]] += 1
-    hot = sum(1 for row in rows if row["priority"] == "Hot")
-    needs_data = sum(1 for row in rows if row["band"] == fit.BAND_INSUFFICIENT_EVIDENCE)
-    needle = (q or "").strip().lower()
-    filtered = [
-        row for row in rows
-        if (stage is None or row["stage"] == stage)
-        and (priority is None or row["priority"] == priority
-             or (priority == "needs_data" and row["band"] == fit.BAND_INSUFFICIENT_EVIDENCE))
-        and (not needle or needle in row["company_name"].lower() or needle in (row["contact_name"] or "").lower())
-    ]
-    return {"items": filtered[offset:offset + limit], "total": len(filtered), "limit": limit, "offset": offset,
-            "counts": {**counts, "all": len(rows), "hot": hot, "needs_data": needs_data,
-                       "ranking_outdated": sum(1 for row in rows if row["ranking_outdated"]),
-                       "delivery_unknown": sum(1 for row in rows if row["delivery_unknown"])},
+    drafts = _draft_index(session)
+    rows = _inbox_rows(session, profile, drafts)
+    filters = _filters(rows, stage=stage, priority=priority, q=q, actionable=actionable, batch_id=batch_id)
+    total, counts = _counts(session, rows, filters)
+    items = _items(session, rows, drafts, filters, limit, offset) if offset < total else []
+    return {"items": items, "total": total, "limit": limit, "offset": offset, "counts": counts,
             "ranking": {"state": fit_queries.ranking_state(profile),
                         "profile_version": profile.version if profile else None,
                         "profile_kind": profile.profile_kind if profile else None}}

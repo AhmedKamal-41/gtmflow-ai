@@ -25,7 +25,7 @@ from tests.conftest import approve_current_draft
 from tests.test_push_endpoints import _lead_by, _scored_setup
 
 pytestmark = pytest.mark.usefixtures("active_seller_profile")
-FAKE_WEBHOOK = "https://hooks.example.invalid/services/T000/B000/fake"
+FAKE_WEBHOOK = "https://hooks.slack.com/services/T000/B000/fake"
 
 
 class SlackSpy:
@@ -54,11 +54,14 @@ class SlackSpy:
 
 
 @pytest.fixture()
-def slack(monkeypatch):
+def slack(monkeypatch, client, db_session_factory):
     spy = SlackSpy()
     monkeypatch.setattr(slack_module.httpx, "post", spy)
     monkeypatch.setattr(push_service, "settings",
-                        config.Settings(**{**config.settings.__dict__, "slack_webhook_url": FAKE_WEBHOOK}))
+                        config.Settings(**{**config.settings.__dict__, "slack_webhook_url": FAKE_WEBHOOK,
+                                         "slack_workspace_id": str(db_session_factory.fixture_owners[0]),
+                                         "slack_workspace_name": "Sales", "slack_channel_name": "#alerts",
+                                         "public_app_url": "https://crm.example.com"}))
     return spy
 
 
@@ -68,6 +71,9 @@ def _hot(client) -> dict:
 
 
 def _push(client, lead_id, **body):
+    preview = client.get(f"/api/leads/{lead_id}/push-preview")
+    if preview.status_code == 200:
+        body["preview_hash"] = preview.json()["preview_hash"]
     return client.post(f"/api/leads/{lead_id}/push", json={"integration_type": "slack", **body})
 
 
@@ -81,7 +87,7 @@ def _rows(db_session, lead_id=None):
 
 # ------------------------------------------------------------ single process
 
-def test_a_repeat_push_is_a_replay_and_an_explicit_redeliver_is_a_new_attempt(client, db_session, slack):
+def test_a_repeat_real_push_is_a_replay_even_with_redeliver(client, db_session, slack):
     lead = _hot(client)
     first = _push(client, lead["id"]).json()
     assert first["status"] == "success" and first["attempt"] == 1 and first["delivery_mode"] == "real"
@@ -90,7 +96,7 @@ def test_a_repeat_push_is_a_replay_and_an_explicit_redeliver_is_a_new_attempt(cl
     again = _push(client, lead["id"], force=True).json()  # force only bypasses the Hot threshold
     assert again["replay"] is True and slack.calls == 1
     second = _push(client, lead["id"], redeliver=True).json()
-    assert second["attempt"] == 2 and second["replay"] is False and slack.calls == 2
+    assert second["attempt"] == 1 and second["replay"] is True and slack.calls == 1
 
 
 def test_a_definite_failure_is_not_retried_automatically_but_may_be_retried_explicitly(client, db_session, slack):

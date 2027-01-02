@@ -1,13 +1,27 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from app.ai import quality_checks as _quality_checks
 from app.core.hashing import content_hash as _content_hash
+
+
+class OutreachGenerationOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tone: Literal["professional", "friendly", "direct"] = "professional"
+    length: Literal["standard", "short"] = "standard"
+    expected_output_id: UUID | None = None
+
+    def writing_preferences(self) -> dict[str, str] | None:
+        # Default options preserve the context hashes of earlier drafts.
+        if self.tone == "professional" and self.length == "standard":
+            return None
+        return {"tone": self.tone, "length": self.length}
 
 
 class AIOutputBase(BaseModel):
