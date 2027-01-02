@@ -9,6 +9,7 @@ import {
   getSellerProfileDemoTemplate,
   getSellerProfileStatus,
   getSellerProfileVersions,
+  recalculateRankings,
   saveSellerProfile,
 } from "@/lib/api";
 import type { Page, SellerProfile, SellerProfileContent, SellerProfileStatus } from "@/types/api";
@@ -29,6 +30,7 @@ vi.mock("@/lib/api", async () => ({
   activateSellerProfile: vi.fn(),
   deactivateSellerProfile: vi.fn(),
   getRankingStatus: vi.fn(),
+  recalculateRankings: vi.fn(),
 }));
 
 function content(kind: "seller" | "demo" = "seller"): SellerProfileContent {
@@ -80,12 +82,65 @@ function statusRegion() {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.mocked(recalculateRankings).mockResolvedValue({
+    batch_id: null, profile_id: "profile-1", profile_version: "1", targeting_hash: "targets",
+    attempted: 2, newly_scored: 1, skipped_unchanged: 1, failed: 0,
+  });
   vi.mocked(getSellerProfile).mockResolvedValue(row(1));
   vi.mocked(getSellerProfileVersions).mockResolvedValue(page([row(1)]));
   vi.mocked(getSellerProfileStatus).mockResolvedValue(status(null, 0));
 });
 
 describe("seller profile activation", () => {
+  it("previews before saving, keeps the signature and retries ranking without reactivating", async () => {
+    const signed = row(2);
+    signed.profile.signature = "Sam Lee\nExample Inc.";
+    vi.mocked(saveSellerProfile).mockResolvedValue(signed);
+    vi.mocked(activateSellerProfile).mockResolvedValue({} as never);
+    vi.mocked(recalculateRankings).mockRejectedValueOnce(new APIError(503, "Try later"));
+    render(<SellerProfilePage />);
+    const field = await screen.findByLabelText(/^Signature/);
+    fireEvent.change(field, { target: { value: signed.profile.signature } });
+    expect(screen.getByText("Advanced settings").closest("details")).not.toHaveAttribute("open");
+    expect(screen.getByLabelText(/^Industries/).closest("details")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Save and activate" }));
+    const review = within(screen.getByRole("region", { name: "Activation preview" }));
+    expect(review.getByText(/earlier drafts need another review/)).toBeInTheDocument();
+    expect(review.getByText(/Sam Lee/)).toBeInTheDocument();
+    expect(saveSellerProfile).not.toHaveBeenCalled();
+    vi.mocked(getSellerProfileStatus).mockResolvedValue(status(signed, 1));
+    fireEvent.click(review.getByRole("button", { name: "Confirm activation" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Retry rankings" }));
+    await screen.findByText(/Rankings updated for 1 lead/);
+    expect(saveSellerProfile).toHaveBeenCalledWith(signed.profile, 1);
+    expect(saveSellerProfile).toHaveBeenCalledTimes(1);
+    expect(activateSellerProfile).toHaveBeenCalledWith("profile-2", 0, false);
+    expect(activateSellerProfile).toHaveBeenCalledTimes(1);
+    expect(recalculateRankings).toHaveBeenCalledTimes(2);
+  });
+
+  it("acknowledges a sample and retries only the failed activation", async () => {
+    const example = row(1, "demo");
+    vi.mocked(getSellerProfileDemoTemplate).mockResolvedValue(example.profile);
+    vi.mocked(saveSellerProfile).mockResolvedValue(example);
+    vi.mocked(activateSellerProfile).mockRejectedValueOnce(new APIError(503, "Unavailable")).mockResolvedValue({} as never);
+    render(<SellerProfilePage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Load GTMFlow demonstration template" }));
+    await screen.findByText(/Example loaded/);
+    fireEvent.click(screen.getByRole("button", { name: "Save and activate" }));
+    const confirm = screen.getByRole("button", { name: "Confirm activation" });
+    expect(confirm).toBeDisabled();
+    fireEvent.click(screen.getByLabelText(/I understand this is a demonstration/));
+    fireEvent.click(confirm);
+    const retry = await screen.findByRole("button", { name: "Retry activation" });
+    await waitFor(() => expect(retry).toBeEnabled());
+    expect(recalculateRankings).not.toHaveBeenCalled();
+    fireEvent.click(retry);
+    await waitFor(() => expect(recalculateRankings).toHaveBeenCalledTimes(1));
+    expect(saveSellerProfile).toHaveBeenCalledTimes(1);
+    expect(activateSellerProfile).toHaveBeenLastCalledWith("profile-1", 0, true);
+  });
+
   it("shows that nothing is saved or active", async () => {
     vi.mocked(getSellerProfile).mockRejectedValue(new APIError(404, "none"));
     vi.mocked(getSellerProfileVersions).mockResolvedValue(page([]));
@@ -241,6 +296,8 @@ describe("seller profile activation", () => {
     expect(await screen.findByText(/Nothing is saved or activated/)).toBeInTheDocument();
     expect(screen.getByLabelText("Company name")).toHaveValue("GTMFlow (demonstration)");
     expect(screen.getByLabelText("Profile purpose")).toHaveValue("demo");
+    fireEvent.click(screen.getByRole("button", { name: "Undo example" }));
+    expect(screen.getByLabelText("Company name")).toHaveValue("");
     expect(saveSellerProfile).not.toHaveBeenCalled();
     expect(activateSellerProfile).not.toHaveBeenCalled();
   });

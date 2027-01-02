@@ -6,6 +6,7 @@ remain for small batches and existing clients.
 """
 from __future__ import annotations
 
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -15,8 +16,9 @@ from sqlalchemy.orm import Session
 from app.core.database import get_session
 from app.jobs.queue import JobError, enqueue, request_cancel
 from app.models.background_job import BackgroundJob, BackgroundJobItem
-from app.schemas.jobs import JobCreate, JobItemRead, JobRead
+from app.schemas.jobs import DraftEligibility, JobCreate, JobItemRead, JobRead
 from app.schemas.pagination import Page
+from app.services.draft_eligibility import draft_eligibility
 from app.services.pagination import paginate, pagination_params
 
 router = APIRouter(tags=["jobs"])
@@ -27,6 +29,18 @@ def _job(session: Session, job_id: UUID) -> BackgroundJob:
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
     return job
+
+
+@router.get("/api/batches/{batch_id}/eligibility", response_model=DraftEligibility,
+            response_model_exclude_none=True)
+def eligibility(batch_id: UUID, lead_id: list[UUID] | None = Query(None, max_length=25),
+                job_type: Literal["generate_outreach", "assistant_outreach", "selected_outreach"] | None = None,
+                session: Session = Depends(get_session)) -> dict:
+    """Whole-import counts or the eligibility of a selection of up to 25 leads."""
+    try:
+        return draft_eligibility(session, batch_id, lead_id, job_type)
+    except JobError as error:
+        raise HTTPException(status_code=error.status_code, detail=error.detail) from None
 
 
 @router.post("/api/batches/{batch_id}/jobs", response_model=JobRead, status_code=status.HTTP_202_ACCEPTED)

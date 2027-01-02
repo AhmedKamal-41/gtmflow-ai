@@ -9,6 +9,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import Uuid
 
 from app.core.database import Base
+from app.core.workspace import WorkspaceRecord
 
 if TYPE_CHECKING:
     from app.models.lead import Lead
@@ -27,7 +28,7 @@ PUSH_FAILED = "failed"
 PUSH_UNKNOWN = "unknown"
 
 
-class IntegrationPush(Base):
+class IntegrationPush(WorkspaceRecord, Base):
     __tablename__ = "integration_pushes"
 
     id: Mapped[uuid.UUID] = mapped_column(

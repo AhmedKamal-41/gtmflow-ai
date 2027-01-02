@@ -6,8 +6,11 @@ import type {
   BatchFitScoreRunSummary,
   BatchFitSummary,
   BatchPushResponse,
+  CSVMapping,
   CurrentReadiness,
   DemoRunResponse,
+  DuplicatePolicy,
+  ImportPreview,
   IntegrationPush,
   Job,
   JobType,
@@ -122,7 +125,7 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const url = `${API_BASE}${path}`;
   const headers: Record<string, string> = {
     ...(init?.headers as Record<string, string> | undefined),
@@ -176,17 +179,27 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
+function csvForm(file: File, mapping?: CSVMapping): FormData {
+  const form = new FormData();
+  form.append("file", file);
+  if (mapping) form.append("mapping", JSON.stringify(mapping));
+  return form;
+}
+
+export function previewBatch(file: File, mapping?: CSVMapping): Promise<ImportPreview> {
+  return request<ImportPreview>("/api/batches/preview", { method: "POST", body: csvForm(file, mapping) });
+}
+
 export function uploadBatch(
   file: File,
   batchName?: string,
+  options: { mapping?: CSVMapping; duplicatePolicy?: DuplicatePolicy; resumeBatchId?: string } = {},
 ): Promise<UploadResponse> {
-  const form = new FormData();
-  form.append("file", file);
+  const form = csvForm(file, options.mapping);
   if (batchName) form.append("batch_name", batchName);
-  return request<UploadResponse>("/api/batches/upload", {
-    method: "POST",
-    body: form,
-  });
+  form.append("duplicate_policy", options.duplicatePolicy ?? "skip");
+  if (options.resumeBatchId) form.append("resume_batch_id", options.resumeBatchId);
+  return request<UploadResponse>("/api/batches/upload", { method: "POST", body: form });
 }
 
 export function getBatches(params?: PageParams): Promise<Page<LeadBatch>> {
@@ -221,9 +234,15 @@ export function generateSummary(leadId: string): Promise<AIOutput> {
   });
 }
 
-export function generateOutreach(leadId: string): Promise<AIOutput> {
+export type DraftOptions = {
+  tone: "professional" | "friendly" | "direct";
+  length: "standard" | "short";
+  expected_output_id?: string;
+};
+
+export function generateOutreach(leadId: string, options?: DraftOptions): Promise<AIOutput> {
   return request<AIOutput>(`/api/leads/${leadId}/generate-outreach`, {
-    method: "POST",
+    method: "POST", body: options ? JSON.stringify(options) : undefined,
   });
 }
 
@@ -253,13 +272,30 @@ export function getLatestAIOutput(
   );
 }
 
+export type PushPreview = {
+  mode: "mock" | "real";
+  workspace: string;
+  channel: string;
+  text: string;
+  review_url: string | null;
+  requires_confirmation: boolean;
+  approved_output_id: string;
+  approved_content_hash: string;
+  preview_hash: string;
+};
+
+export function getPushPreview(leadId: string) {
+  return request<PushPreview>(`/api/leads/${leadId}/push-preview`);
+}
+
 export function pushLead(
   leadId: string,
   force = false,
+  previewHash?: string,
 ): Promise<IntegrationPush> {
   return request<IntegrationPush>(`/api/leads/${leadId}/push`, {
     method: "POST",
-    body: JSON.stringify({ integration_type: "slack", force }),
+    body: JSON.stringify({ integration_type: "slack", force, preview_hash: previewHash }),
   });
 }
 
@@ -321,6 +357,35 @@ export function approveOutreach(
 
 // ---- Phase 10: background jobs ------------------------------------------
 
+export type DraftEligibility = {
+  total: number;
+  eligible_count: number;
+  existing_drafts: number;
+  blocked: number;
+  incomplete: boolean;
+  eligible_ids?: string[];
+  existing_ids?: string[];
+  blocked_ids?: string[];
+};
+
+export function getDraftEligibility(batchId: string, leadIds?: string[], jobType?: "assistant_outreach"): Promise<DraftEligibility> {
+  const query = new URLSearchParams();
+  if (jobType) query.set("job_type", jobType);
+  for (const id of leadIds ?? []) query.append("lead_id", id);
+  return request<DraftEligibility>(`/api/batches/${batchId}/eligibility${query.size ? "?" + query : ""}`);
+}
+
+export type JobItem = {
+  lead_id: string;
+  status: string;
+  outcome: { reason?: string } | null;
+  error: string | null;
+};
+
+export function listJobItems(jobId: string): Promise<Page<JobItem>> {
+  return request<Page<JobItem>>(`/api/jobs/${jobId}/items?limit=200`);
+}
+
 export function createBatchJob(
   batchId: string,
   jobType: JobType,
@@ -345,6 +410,9 @@ export function getJob(jobId: string): Promise<Job> {
 }
 
 export type AssistantStatus = {
+  model?: string;
+  fallback_enabled?: boolean;
+  detail?: string;
   mode: "mock" | "openai";
   configured: boolean;
   can_run: boolean;
@@ -357,7 +425,16 @@ export type AssistantResult = {
   batch_id: string;
   mode: "mock" | "openai";
   model: string;
-  status: "proposed" | "no_matches" | "stopped";
+  status: "proposed" | "no_matches" | "stopped" | "clarification_required";
+  matched_filters: {
+    priority: string | null;
+    industry: string | null;
+    location: string | null;
+    company_name: string | null;
+    max_leads: number;
+  };
+  eligible_count: number;
+  matched_count: number;
   message: string;
   leads: {
     id: string;
@@ -531,8 +608,9 @@ export async function logout(): Promise<void> {
 
 export type AuthOptions = {
   self_signup: boolean;
+  password_recovery: boolean;
   guest_access: boolean;
-  email_delivery: "mock" | "smtp";
+  email_delivery: "disabled" | "mock" | "smtp";
   guest_can_edit: boolean;
 };
 
@@ -554,6 +632,20 @@ export function resendCode(email: string): Promise<{ message: string }> {
   });
 }
 
+export function forgotPassword(email: string): Promise<{ message: string }> {
+  return request<{ message: string }>("/api/auth/forgot-password", {
+    method: "POST",
+    body: JSON.stringify({ email }),
+  });
+}
+
+export function resetPassword(email: string, code: string, password: string): Promise<{ message: string }> {
+  return request<{ message: string }>("/api/auth/reset-password", {
+    method: "POST",
+    body: JSON.stringify({ email, code, password }),
+  });
+}
+
 export async function verifyEmail(email: string, code: string): Promise<SessionInfo> {
   const info = await request<SessionInfo>("/api/auth/verify-email", {
     method: "POST",
@@ -569,9 +661,13 @@ export async function continueAsGuest(): Promise<SessionInfo> {
   return info;
 }
 
+export function resetDemo(): Promise<{ total_leads: number }> {
+  return request<{ total_leads: number }>("/api/demo/reset", { method: "POST" });
+}
+
 // ---- The rep's workspace: lead inbox and drafting model --------------------
 
-export type LeadStage = "needs_score" | "needs_draft" | "to_review" | "outdated" | "rejected" | "approved" | "sent";
+export type LeadStage = "needs_score" | "needs_draft" | "to_review" | "outdated" | "rejected" | "approved" | "simulated" | "sent";
 
 export type InboxItem = {
   id: string;
@@ -581,6 +677,7 @@ export type InboxItem = {
   industry: string | null;
   batch_id: string;
   batch_name: string | null;
+  batch_created_at?: string;
   // Current ranking against the active seller profile. priority null with a
   // band = "needs data"; no band = not ranked (ranking_outdated: only
   // against earlier target preferences).
@@ -589,9 +686,12 @@ export type InboxItem = {
   band: string | null;
   evidence_coverage_pct: number | null;
   ranking_reason: string | null;
+  strongest_match?: string | null;
+  missing_fields?: string[];
   ranking_outdated: boolean;
   stage: LeadStage;
   delivery_unknown: boolean;
+  delivery_mode?: "real" | "mock" | null;
   draft_model: string | null;
   blocked: boolean;
   updated_at: string;
@@ -612,6 +712,7 @@ export function getInbox(params: {
   stage?: LeadStage;
   priority?: InboxPriority;
   q?: string;
+  actionable?: boolean;
   limit?: number;
   offset?: number;
 } = {}): Promise<InboxPage> {
@@ -624,6 +725,8 @@ export function getInbox(params: {
 }
 
 export type AIStatus = {
+  model?: string;
+  fallback_active?: boolean;
   mode: "mock" | "fine_tuned" | "openai" | "unavailable";
   label: string;
   detail: string;
@@ -636,4 +739,23 @@ export type AIStatus = {
 
 export function getAIStatus(): Promise<AIStatus> {
   return request<AIStatus>("/api/ai/status");
+}
+
+export type ContactFields = Partial<Record<
+  "website" | "industry" | "contact_name" | "contact_email" | "contact_title" |
+  "company_size" | "location" | "source" | "notes" | "pain_points" | "status", string | null
+>> & { company_name: string };
+
+export function saveContact(fields: ContactFields, id?: string): Promise<Lead> {
+  return request<Lead>(id ? `/api/leads/${id}` : "/api/leads", {
+    method: id ? "PATCH" : "POST", body: JSON.stringify(fields),
+  });
+}
+
+export function archiveContact(id: string): Promise<Lead> {
+  return request<Lead>(`/api/leads/${id}/archive`, { method: "POST" });
+}
+
+export function deleteContact(id: string): Promise<void> {
+  return request<void>(`/api/leads/${id}?confirm=true`, { method: "DELETE" });
 }

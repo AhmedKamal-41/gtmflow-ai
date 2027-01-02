@@ -46,8 +46,8 @@ export function AIOutputCard({
 
   return (
     <Card padding="none">
-      <div className="flex items-center justify-between gap-4 border-b border-slate-100 px-5 py-3.5">
-        <div className="flex items-center gap-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-100 px-5 py-3.5">
+        <div className="flex flex-wrap items-center gap-2.5">
           <span className="grid h-8 w-8 place-items-center rounded-lg bg-brand-50 text-brand-600">
             <Icon name={meta.icon} className="h-4 w-4" />
           </span>
@@ -77,7 +77,7 @@ export function AIOutputCard({
             </span>
           )}
         </div>
-        <div className="flex items-center gap-2 text-xs text-slate-400">
+        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
           <span className="rounded-md bg-slate-100 px-1.5 py-0.5 font-medium text-slate-500">
             {output.model_used ?? "mock"}
           </span>
@@ -88,7 +88,7 @@ export function AIOutputCard({
         {output.output_type === "company_summary" && grounded ? (
           <GroundedSummaryView content={output.content as unknown as GroundedSummaryContent} />
         ) : output.output_type === "outreach_email" && grounded ? (
-          <GroundedOutreachView content={output.content as unknown as GroundedOutreachContent} />
+          <GroundedOutreachView content={output.content as unknown as GroundedOutreachContent} snapshot={output.input_snapshot} />
         ) : output.output_type === "company_summary" ? (
           <SummaryView content={output.content as unknown as SummaryContent} />
         ) : output.output_type === "outreach_email" ? (
@@ -222,7 +222,20 @@ function GroundedSummaryView({ content }: { content: GroundedSummaryContent }) {
   );
 }
 
-function GroundedOutreachView({ content }: { content: GroundedOutreachContent }) {
+// Cite the exact source snapshot used for this revision. Live lead fields
+// can change independently after a draft is saved.
+function GroundedOutreachView({ content, snapshot }: { content: GroundedOutreachContent; snapshot: AIOutput["input_snapshot"] }) {
+  const seller = snapshot?.seller as Record<string, unknown> | undefined;
+  const references = new Map<string, string>();
+  for (const group of [snapshot?.lead_facts, seller?.capabilities, seller?.approved_claims]) {
+    if (!Array.isArray(group)) continue;
+    for (const item of group) {
+      const value = item?.value ?? item?.text ?? item?.claim;
+      if (typeof item?.id === "string" && typeof value === "string") {
+        references.set(item.id, value + (item.source && item.claim ? " (" + item.source + ")" : ""));
+      }
+    }
+  }
   return (
     <div className="space-y-4 text-sm leading-relaxed text-slate-800">
       <div>
@@ -237,16 +250,16 @@ function GroundedOutreachView({ content }: { content: GroundedOutreachContent })
       </div>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <div>
-          <FieldLabel>Based on these facts</FieldLabel>
-          <Chips items={content.lead_facts_used} />
+          <FieldLabel>Lead facts used</FieldLabel>
+          <Chips items={content.lead_facts_used} references={references} />
         </div>
         <div>
           <FieldLabel>Capabilities mentioned</FieldLabel>
-          {content.capabilities_used.length ? <Chips items={content.capabilities_used} /> : <p className="mt-1 text-slate-500">None</p>}
+          {content.capabilities_used.length ? <Chips items={content.capabilities_used} references={references} /> : <p className="mt-1 text-slate-500">None</p>}
         </div>
         <div>
           <FieldLabel>Approved claims used</FieldLabel>
-          {content.claims_used.length ? <Chips items={content.claims_used} /> : <p className="mt-1 text-slate-500">None</p>}
+          {content.claims_used.length ? <Chips items={content.claims_used} references={references} /> : <p className="mt-1 text-slate-500">None</p>}
         </div>
       </div>
       {content.unknowns_acknowledged?.length > 0 && (
@@ -284,7 +297,7 @@ export function readableId(id: string): string {
   return text.replace(/[_-]+/g, " ");
 }
 
-function Chips({ items }: { items: string[] }) {
+function Chips({ items, references }: { items: string[]; references?: Map<string, string> }) {
   return (
     <div className="mt-1.5 flex flex-wrap gap-1.5">
       {items.map((p) => (
@@ -293,7 +306,7 @@ function Chips({ items }: { items: string[] }) {
           title={p}
           className="rounded-md bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600"
         >
-          {readableId(p)}
+          {readableId(p)}{references?.get(p) && <span className="block font-normal text-slate-800">{references.get(p)}</span>}
         </span>
       ))}
     </div>

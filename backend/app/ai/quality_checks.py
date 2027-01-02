@@ -57,7 +57,14 @@ _INVENTED = re.compile(
     r"making an impact|we excel|actively engaged|growing company",
     re.IGNORECASE,
 )
-_PLACEHOLDER = re.compile(r"\[(your|company|name|position|title)[^\]]*\]|my name is from", re.IGNORECASE)
+_PLACEHOLDER = re.compile(
+    r"\{\{[^{}\n]+\}\}|\$?\{[\w .-]+\}|\[\[[^\]\n]+\]\]"
+    r"|(?:\[|<|%|\*\|)\s*(?:your|company|name|position|title|first|last|full|contact|"
+    r"recipient|prospect|sender|insert|personalize|customize|signature|product|industry|"
+    r"email|phone|link|date|client|business|role|job|organization|tbd|placeholder|"
+    r"fname|lname)[^\]<>%|@\n]{0,120}(?:\]|>|%|\|\*)"
+    r"|my name is from", re.IGNORECASE,
+)
 _OWN_WEB = re.compile(r"(check (out )?(our|us)|our (website|profile)|visit us|connect with us)", re.IGNORECASE)
 # A hypothesis that only states an unknown ("It is unconfirmed whether the
 # company has a current interest in ...") invents nothing.
@@ -105,6 +112,10 @@ def _without_recorded_values(text: str, ctx: dict[str, Any]) -> str:
 
 def _outreach_fields(output: dict[str, Any]) -> list[tuple[str, str]]:
     return [(name, str(output.get(name) or "")) for name in ("subject", "email_body", "call_note")]
+
+
+def has_placeholder(output: dict[str, Any]) -> bool:
+    return any(_PLACEHOLDER.search(text) for _, text in _outreach_fields(output))
 
 
 def check_outreach(output: dict[str, Any], ctx: dict[str, Any]) -> list[dict[str, Any]]:

@@ -24,9 +24,11 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.actor import Actor, reset_actor, set_actor
-from app.jobs.handlers import HANDLERS, JobFatalError, TransientItemError
+from app.core.workspace import ARCHIVE
+from app.jobs.handlers import GUEST_JOB_TYPES, HANDLERS, RETIRED_JOB_TYPES, JobFatalError, TransientItemError
 from app.jobs.queue import Clock, _event, utcnow
-from app.models import Lead
+from app.models import Lead, LeadBatch, User
+from app.models.auth import ROLE_GUEST, ROLE_OPERATOR
 from app.models.background_job import (
     ITEM_FAILED,
     ITEM_PENDING,
@@ -84,7 +86,8 @@ def _close(session: Session, job: BackgroundJob, status: str, clock: Clock, *,
 def _materialize(session: Session, job: BackgroundJob) -> None:
     handler = HANDLERS[job.job_type]
     lead_ids = handler.select_leads(session, job)
-    session.add_all(BackgroundJobItem(job_id=job.id, lead_id=lead_id, position=i, status=ITEM_PENDING, attempts=0)
+    session.add_all(BackgroundJobItem(workspace_id=job.workspace_id, job_id=job.id, lead_id=lead_id,
+                                      position=i, status=ITEM_PENDING, attempts=0)
                     for i, lead_id in enumerate(lead_ids))
     job.total_items = len(lead_ids)
     job.counts = {ITEM_PENDING: len(lead_ids)}
@@ -98,10 +101,25 @@ def run_job(factory: sessionmaker[Session], job_id: UUID, worker_id: str, *, lea
     actor "job:<who queued it>" (Phase 12)."""
     with factory() as session:
         job = session.get(BackgroundJob, job_id)
-        queued_by = job.created_by or "unknown"
-        user_id = str(job.created_by_user_id) if job.created_by_user_id else None
-    token = set_actor(Actor(label=f"job:{queued_by}"[:64], user_id=user_id))
+        if job is None or job.status != JOB_RUNNING or job.lease_owner != worker_id:
+            return LOST
+        # The worker can see the queue across all workspaces. Resolve the
+        # principal from the database on every claim, including recovery.
+        workspace_id = job.workspace_id
+        owner = (session.get(User, workspace_id) if workspace_id not in (None, ARCHIVE)
+                 and job.created_by_user_id == workspace_id else None)
+        role = owner.role if owner and owner.is_active else None
+        actor = Actor(label=f"job:{job.created_by or 'unknown'}"[:64],
+                      user_id=str(owner.id) if owner else None, role=role, workspace_id=workspace_id)
+        job_type = job.job_type
+    token = set_actor(actor)
     try:
+        if job_type in RETIRED_JOB_TYPES:
+            return _fail(factory, job_id, worker_id, lease_seconds, clock,
+                         f"The '{job_type}' job type was retired; use 'fit_score' instead.")
+        if role != ROLE_OPERATOR and not (role == ROLE_GUEST and job_type in GUEST_JOB_TYPES):
+            return _fail(factory, job_id, worker_id, lease_seconds, clock,
+                         "The job owner cannot run work in this workspace.")
         return _run_job(factory, job_id, worker_id, lease_seconds=lease_seconds, clock=clock,
                         should_stop=should_stop, item_limit=item_limit)
     finally:
@@ -110,9 +128,14 @@ def run_job(factory: sessionmaker[Session], job_id: UUID, worker_id: str, *, lea
 
 def _run_job(factory: sessionmaker[Session], job_id: UUID, worker_id: str, *, lease_seconds: float,
              clock: Clock, should_stop: Callable[[], bool], item_limit: int | None) -> str:
-    handler = HANDLERS[_job_type(factory, job_id)]
     with factory() as session:
         job = session.get(BackgroundJob, job_id)
+        if job is None or job.status != JOB_RUNNING or job.lease_owner != worker_id:
+            return LOST
+        handler = HANDLERS[job.job_type]
+        if job.batch_id is None or session.get(LeadBatch, job.batch_id) is None:
+            session.rollback()
+            return _fail(factory, job_id, worker_id, lease_seconds, clock, "Job import is unavailable.")
         if job.total_items is None:
             try:
                 _materialize(session, job)
@@ -130,7 +153,7 @@ def _run_job(factory: sessionmaker[Session], job_id: UUID, worker_id: str, *, le
     while True:
         with factory() as session:
             job = session.get(BackgroundJob, job_id)
-            if job.status != JOB_RUNNING or job.lease_owner != worker_id:
+            if job is None or job.status != JOB_RUNNING or job.lease_owner != worker_id:
                 return LOST
             if job.cancel_requested:
                 try:
@@ -163,6 +186,8 @@ def _run_job(factory: sessionmaker[Session], job_id: UUID, worker_id: str, *, le
             item_id = item.id
             lead = session.get(Lead, item.lead_id)
             try:
+                if lead is None or lead.batch_id != job.batch_id:
+                    raise JobFatalError("Job lead is unavailable in this import.")
                 status, outcome = handler.process(session, job, lead)
             except JobFatalError as error:
                 session.rollback()
@@ -186,11 +211,6 @@ def _run_job(factory: sessionmaker[Session], job_id: UUID, worker_id: str, *, le
                 return LOST
             session.commit()
             processed += 1
-
-
-def _job_type(factory: sessionmaker[Session], job_id: UUID) -> str:
-    with factory() as session:
-        return session.get(BackgroundJob, job_id).job_type
 
 
 def _retry(factory, job_id, item_id, worker_id, lease_seconds, clock, message) -> str | None:

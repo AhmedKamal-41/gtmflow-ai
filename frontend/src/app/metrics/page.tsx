@@ -1,26 +1,26 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 
 import { Button } from "@/components/Button";
 import { Card } from "@/components/Card";
-import { Donut, Funnel, Gauge } from "@/components/charts";
+import { Donut } from "@/components/charts";
 import { ErrorMessage } from "@/components/ErrorMessage";
-import { RankingBadge } from "@/components/PriorityBadge";
 import { Icon } from "@/components/Icon";
 import { LoadingState } from "@/components/LoadingState";
 import { PageHeader } from "@/components/PageHeader";
-import { StatCard } from "@/components/StatCard";
 import { APIError, getMetricsDashboard } from "@/lib/api";
-import { loadSampleLeads } from "@/lib/sampleData";
+import { useAuth } from "@/components/AuthProvider";
+import { SAMPLE_CSV_URL } from "@/lib/sampleData";
 import type { MetricsDashboard } from "@/types/api";
 
 export default function MetricsPage() {
   const router = useRouter();
   const [metrics, setMetrics] = useState<MetricsDashboard | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [seeding, setSeeding] = useState(false);
+  const role = useAuth().session?.role;
 
   const load = useCallback(async () => {
     setError(null);
@@ -39,30 +39,15 @@ export default function MetricsPage() {
     void load();
   }, [load]);
 
-  async function handleSeed() {
-    setSeeding(true);
-    setError(null);
-    try {
-      await loadSampleLeads();
-      await load();
-    } catch (e) {
-      setError(
-        e instanceof APIError ? (e.detail ?? e.message) : "Could not load the sample leads.",
-      );
-    } finally {
-      setSeeding(false);
-    }
-  }
-
   const isEmpty = metrics != null && metrics.total_leads_uploaded === 0;
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="Insights"
-        description="How your pipeline is moving: leads scored, drafts approved, and hot leads sent to Slack. Time saved is a rough estimate (about 5 minutes a lead), not a measurement."
+        description="See which leads have a current draft and track the conversations you record."
         actions={
-          metrics && !isEmpty ? (
+          (error || (metrics && !isEmpty)) ? (
             <Button variant="secondary" icon="refresh" onClick={load}>
               Refresh
             </Button>
@@ -82,243 +67,143 @@ export default function MetricsPage() {
             <div className="text-lg font-semibold text-slate-900">
               No data yet
             </div>
-            <p className="max-w-sm text-sm text-slate-600">
-              Import a lead list to see how your pipeline moves, or start with sample data.
-            </p>
-            <div className="flex flex-wrap justify-center gap-2">
-              <Button icon="upload" onClick={() => router.push("/imports")}>
-                Import leads
-              </Button>
-              <Button variant="secondary" loading={seeding} onClick={handleSeed}>
-                Try with sample data
-              </Button>
-            </div>
+            {role === "operator" ? (
+              <>
+                <p className="max-w-sm text-sm text-slate-600">Add your first leads to start tracking progress.</p>
+                <div className="flex flex-wrap justify-center gap-2">
+                  <Button icon="upload" onClick={() => router.push("/imports")}>Import leads</Button>
+                  <Link href="/leads/new" className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium hover:bg-slate-50">Add one lead</Link>
+                </div>
+                <a href={SAMPLE_CSV_URL} download className="text-xs font-medium text-brand-700 hover:underline">Download the CSV template</a>
+              </>
+            ) : (
+              <p className="text-sm text-slate-600">
+                {role === "guest" ? "Use Reset demo to restore your sample companies." : "Insights appear after leads have been added."}
+              </p>
+            )}
           </div>
         </Card>
       )}
 
-      {metrics && !isEmpty && <Dashboard m={metrics} router={router} />}
+      {metrics && !isEmpty && <Dashboard m={metrics} />}
     </div>
   );
 }
 
-function Dashboard({
-  m,
-  router,
-}: {
-  m: MetricsDashboard;
-  router: ReturnType<typeof useRouter>;
-}) {
+function Totals({ values }: { values: [string, number | string][] }) {
   return (
-    <div className="space-y-6">
-      <DataModeBanner mode={m.data_mode} />
-      {/* Headline stats */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <StatCard
-          label="Total leads"
-          value={m.total_leads_uploaded}
-          icon="layers"
-          tone="brand"
-        />
-        <StatCard
-          label="Ranked leads"
-          value={m.total_leads_processed}
-          hint={`${m.automation_coverage}% automation coverage`}
-          icon="target"
-        />
-        <StatCard
-          label="Avg ranking score"
-          value={m.average_lead_score}
-          hint="target-customer match, out of 100"
-          icon="chart"
-        />
-        <StatCard
-          label="Hours saved (est.)"
-          value={m.estimated_time_saved_hours}
-          hint={`${m.estimated_time_saved_minutes} minutes`}
-          icon="clock"
-          tone="positive"
-        />
-      </div>
+    <dl className="grid grid-cols-2 gap-x-4 gap-y-5 sm:grid-cols-4">
+      {values.map(([label, value]) => (
+        <div key={label}>
+          <dt className="text-sm font-medium text-slate-600">{label}</dt>
+          <dd className="tabular mt-1 text-2xl font-semibold text-slate-900">{value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
 
-      <Card
-        title={m.ranking_profile_version ? `Ranking against seller profile version ${m.ranking_profile_version}` : "Ranking"}
-        icon="target"
-      >
-        {m.ranking_state !== "ready" ? (
-          <p className="text-sm text-amber-800">
-            Leads are not ranked: {m.ranking_state === "setup_required"
-              ? "the active seller profile has no target customers."
-              : "no seller profile is active."}
-          </p>
-        ) : (
-          <div className="flex flex-wrap items-center gap-4 text-sm">
-            <span>
-              <span className="tabular font-semibold text-slate-900">{m.fit_scored_leads.toLocaleString()}</span>{" "}
-              leads ranked
-            </span>
-            <span className="flex items-center gap-1.5"><RankingBadge priority="Hot" band="strong_match" /> {m.fit_strong_match.toLocaleString()}</span>
-            <span className="flex items-center gap-1.5"><RankingBadge priority="Warm" band="partial_match" /> {m.fit_partial_match.toLocaleString()}</span>
-            <span className="flex items-center gap-1.5"><RankingBadge priority="Cold" band="weak_match" /> {m.fit_weak_match.toLocaleString()}</span>
-            <span className="flex items-center gap-1.5">
-              <RankingBadge priority={null} band="insufficient_evidence" /> {m.fit_insufficient_evidence.toLocaleString()}
-            </span>
-            {m.fit_outdated_leads > 0 && (
-              <span className="text-amber-800">{m.fit_outdated_leads.toLocaleString()} outdated</span>
-            )}
-          </div>
-        )}
-        <p className="mt-2 text-xs text-slate-500">
-          Distinct leads, each counted once by its current ranking against the active seller profile&apos;s target
-          customers -- ranking again doesn&apos;t inflate these, and rankings made against earlier target customers
-          are counted as outdated, not ranked. Not a purchase-probability or approval signal.
+function Dashboard({ m }: { m: MetricsDashboard }) {
+  const leads = m.lead_counts;
+  const progress = [
+    { name: "Active leads", count: m.total_leads_uploaded, color: "bg-brand-600" },
+    { name: "Currently ranked", count: m.fit_scored_leads, color: "bg-brand-500" },
+    { name: "With a draft", count: leads.drafted, color: "bg-indigo-500" },
+    { name: "Current draft approved", count: leads.approved, color: "bg-emerald-600" },
+    { name: "Sent to Slack", count: leads.sent, color: "bg-teal-600" },
+    { name: "Simulated handoffs", count: leads.simulated, color: "bg-slate-400" },
+  ];
+  return (
+    <div className="space-y-5">
+      <DataModeBanner mode={m.data_mode} />
+      <Card title="Customer conversations" icon="chart"
+        subtitle="Each active lead counts once per outcome you record. Slack handoffs and copies do not count as customer contact.">
+        <Totals values={[
+          ["Contacted", leads.contacted], ["Replied", leads.replied], ["Converted", leads.converted],
+          ["Reply rate", leads.contacted ? leads.reply_rate + "%" : "—"],
+        ]} />
+        <p className="mt-4 text-sm text-slate-600">
+          {leads.contacted ? <>{leads.replied_after_contact} of {leads.contacted} contacted leads have a reply recorded after contact.</>
+            : "Record a contact on a lead to start measuring reply rate."}
         </p>
       </Card>
 
-      {/* Funnel + priority donut */}
-      <div className="grid gap-6 lg:grid-cols-3">
-        <Card
-          title="Pipeline funnel"
-          subtitle="Each stage as a share of leads uploaded"
-          icon="chart"
-          className="lg:col-span-2"
-        >
-          <Funnel
-            stages={[
-              { label: "Uploaded", value: m.total_leads_uploaded, color: "#1d4ed8" },
-              { label: "Scored (legacy v1)", value: m.total_leads_processed, color: "#2563eb" },
-              { label: "Outreach generated", value: m.outreach_generated, color: "#3b82f6" },
-              { label: "Approved", value: m.outreach_approved, color: "#60a5fa" },
-              { label: "Pushed (unique)", value: m.unique_leads_pushed, color: "#10b981" },
-            ]}
-          />
+      <div className="grid gap-5 lg:grid-cols-2">
+        <Card title="Lead progress" subtitle="Each row shows distinct leads as a share of active leads." icon="layers">
+          <dl className="space-y-3">
+            {progress.map(({ name, count, color }) => {
+              const percent = Math.round(100 * count / m.total_leads_uploaded);
+              return (
+                <div key={name} className="grid grid-cols-[1fr_auto] gap-1.5 text-sm">
+                  <dt className="text-slate-700">{name}</dt>
+                  <dd className="tabular font-semibold">{count.toLocaleString()} <span className="ml-2 text-xs font-normal text-slate-500">{percent}%</span></dd>
+                  <div aria-hidden="true" className="col-span-2 h-1.5 rounded-full bg-slate-100">
+                    <div className={"h-full rounded-full " + color} style={{ width: percent + "%" }} />
+                  </div>
+                </div>
+              );
+            })}
+          </dl>
+          <p className="mt-4 text-xs text-slate-600">Handoffs count only for the latest approved version. A real Slack handoff takes precedence over a simulation.</p>
         </Card>
-
-        <Card title="Priority split (current rankings)" icon="flame">
-          <div className="flex justify-center py-2">
-            <Donut
-              centerValue={m.total_leads_processed}
-              centerLabel="Scored"
-              segments={[
-                { label: "Hot", value: m.hot_leads, color: "#ef4444" },
-                { label: "Warm", value: m.warm_leads, color: "#f59e0b" },
-                { label: "Cold", value: m.cold_leads, color: "#94a3b8" },
-              ]}
-            />
-          </div>
-        </Card>
-      </div>
-
-      {/* Gauges + time saved */}
-      <div className="grid gap-6 lg:grid-cols-3">
-        <Card title="Quality rates" icon="check" className="lg:col-span-2">
-          <div className="flex flex-wrap items-center justify-around gap-6 py-3">
-            <Gauge percent={m.approval_rate} label="Approval rate" color="#10b981" />
-            <Gauge
-              percent={m.push_success_rate}
-              label="Push success"
-              color="#10b981"
-            />
-            <Gauge
-              percent={m.automation_coverage}
-              label="Automation"
-              color="#2563eb"
-            />
-          </div>
-        </Card>
-
-        <Card title="Estimated time saved" icon="clock">
-          <div className="flex h-full flex-col justify-center py-2">
-            <div className="tabular text-4xl font-bold text-emerald-600">
-              {m.estimated_time_saved_hours}
-              <span className="ml-1.5 text-lg font-medium text-slate-400">
-                hrs
-              </span>
-            </div>
-            <div className="tabular mt-1 text-sm text-slate-500">
-              {m.estimated_time_saved_minutes} minutes across{" "}
-              {m.total_leads_processed} processed leads
-            </div>
-            <div className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800 ring-1 ring-inset ring-amber-600/20">
-              Demo estimate: about 5 min per processed lead, not measured rep
-              time.
-            </div>
-          </div>
+        <Card title="Target customer fit" icon="target"
+          subtitle={m.ranking_profile_version ? "Current rankings for seller profile version " + m.ranking_profile_version : undefined}>
+          {m.ranking_state === "ready" ? (
+            <>
+              <div className="flex justify-center py-2 [&>div]:flex-wrap [&>div]:justify-center">
+                <Donut centerValue={m.fit_scored_leads} centerLabel="Ranked" size={148} segments={[
+                  { label: "Hot", value: m.hot_leads, color: "#ef4444" },
+                  { label: "Warm", value: m.warm_leads, color: "#f59e0b" },
+                  { label: "Cold", value: m.cold_leads, color: "#64748b" },
+                  { label: "Needs data", value: m.fit_insufficient_evidence, color: "#818cf8" },
+                ]} />
+              </div>
+              <p className="mt-3 text-sm text-slate-600">
+                {m.fit_scored_leads ? <>Average match {m.average_lead_score}/100. </> : null}
+                {m.fit_outdated_leads} outdated rankings.
+              </p>
+              {m.fit_insufficient_evidence > 0 && (
+                <Link className="mt-2 inline-block text-sm font-medium text-brand-700 hover:underline" href="/leads?priority=needs_data">
+                  Review leads with missing information
+                </Link>
+              )}
+            </>
+          ) : (
+            <p className="text-sm text-slate-600">
+              <Link className="font-medium text-brand-700 hover:underline" href="/seller-profile">
+                {m.ranking_state === "setup_required" ? "Add target customers" : "Activate a seller profile"}
+              </Link>{" "}to rank your leads.
+            </p>
+          )}
         </Card>
       </div>
 
-      {/* Detail stats */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <StatCard label="Outreach generated" value={m.outreach_generated} icon="sparkles" />
-        <StatCard
-          label="Approved"
-          value={m.outreach_approved}
-          tone="positive"
-          icon="check"
-        />
-        <StatCard
-          label="Rejected"
-          value={m.outreach_rejected}
-          tone={m.outreach_rejected > 0 ? "danger" : "default"}
-          icon="x"
-        />
-        <StatCard label="Approval rate" value={`${m.approval_rate}%`} icon="target" />
-        <StatCard label="Pending review" value={m.outreach_pending_review} icon="clock" />
-        <StatCard
-          label="Approved of reviewed"
-          value={`${m.reviewed_approval_rate}%`}
-          icon="check"
-        />
-        <StatCard label="Pushed (rows)" value={m.leads_pushed} icon="send" />
-        <StatCard label="Unique leads pushed" value={m.unique_leads_pushed} icon="send" />
-        <StatCard
-          label="Failed pushes"
-          value={m.failed_push_count}
-          tone={m.failed_push_count > 0 ? "danger" : "default"}
-          icon="alert"
-        />
-        <StatCard
-          label="Delivery outcome unknown"
-          value={m.push_unknown_count}
-          tone={m.push_unknown_count > 0 ? "warning" : "default"}
-          icon="alert"
-        />
-        <StatCard
-          label="Missing-data rate"
-          value={`${m.missing_data_rate}%`}
-          tone={m.missing_data_rate > 50 ? "warning" : "default"}
-          icon="file"
-        />
-      </div>
+      <Card title="Draft versions" icon="sparkles"
+        subtitle="New drafts and saved edits each create a version. Each version counts once by its latest review.">
+        <Totals values={[
+          ["Saved versions", m.outreach_generated], ["Approved versions", m.outreach_approved],
+          ["Rejected versions", m.outreach_rejected], ["Pending review", m.outreach_pending_review],
+          ["Approved of reviewed", m.outreach_approved + m.outreach_rejected ? m.reviewed_approval_rate + "%" : "—"],
+          ["Current drafts to review", leads.pending_review], ["Current drafts rejected", leads.rejected],
+          ["Outdated drafts", leads.outdated],
+        ]} />
+        <p className="mt-4 text-xs text-slate-600">Repeat reviews replace the previous decision for that version, so the approval rate can never pass 100%. Older versions stay in this history.</p>
+      </Card>
+
+      <Card title="Slack activity" icon="send" subtitle="Attempts include retries and earlier versions. Simulations stay inside the app.">
+        <Totals values={[
+          ["Real handoffs", m.real_messages_delivered], ["Simulations", m.mock_messages_delivered],
+          ["Delivery outcome unknown", m.push_unknown_count], ["Failed attempts", m.failed_push_count],
+        ]} />
+        {!!m.push_unknown_count && <p className="mt-4 text-sm text-amber-800">Check Slack before retrying any handoff with an unknown outcome.</p>}
+      </Card>
 
       <ModeBreakdown m={m} />
-
-      {/* How to read */}
-      <div className="flex items-start gap-2.5 rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-600">
-        <Icon name="alert" className="h-4 w-4 flex-none translate-y-0.5 text-slate-400" />
-        <p>
-          <span className="font-semibold text-slate-700">How to read this:</span>{" "}
-          Approval counts each outreach draft once, by its latest review: a
-          draft approved, rejected and approved again is one approved draft, so
-          the approval rate can never pass 100%. A new or edited draft is a new
-          draft. <em>Pushed (rows)</em> counts every delivered message, so a
-          lead delivered twice contributes 2; <em>Unique leads pushed</em>
-          deduplicates by lead. A delivery with an unknown outcome may or may
-          not have reached Slack and is never resent automatically. Mock and
-          real are shown separately below. Numbers refresh on load and when you
-          press Refresh.
-        </p>
-      </div>
-
-      <div>
-        <Button
-          variant="ghost"
-          icon="arrow-right"
-          onClick={() => router.push("/batches")}
-        >
-          View batches
-        </Button>
-      </div>
+      <Card title="Estimated time saved" icon="clock">
+        <p className="text-sm text-slate-700"><strong>{m.estimated_time_saved_minutes.toLocaleString()} minutes</strong> estimated at 5 minutes per ranked lead.
+          Actual time saved is not measured.</p>
+        <p className="mt-2 text-sm text-slate-600">{m.missing_data_rate}% of active leads lack an email address or website.</p>
+      </Card>
     </div>
   );
 }
@@ -326,9 +211,9 @@ function Dashboard({
 const DATA_MODE_TEXT: Record<MetricsDashboard["data_mode"], string | null> = {
   empty: null,
   mock_only:
-    "Everything below comes from the mock generator and the mock Slack webhook: no real model wrote these drafts and no message left this app.",
-  real_only: "Everything below comes from a real model and a real Slack webhook.",
-  mixed: "This data mixes mock and real work. See the mock-versus-real breakdown below.",
+    "Drafting and Slack activity used local tools. For simulated handoffs, no message left this app.",
+  real_only: "Recorded model or Slack activity used live integrations.",
+  mixed: "This data mixes mock and real activity. The tables below separate draft generation and Slack handoffs.",
 };
 
 function DataModeBanner({ mode }: { mode: MetricsDashboard["data_mode"] }) {
@@ -354,12 +239,12 @@ function ModeBreakdown({ m }: { m: MetricsDashboard }) {
   const modes = ["mock", "real", "unknown"] as const;
   return (
     <Card
-      title="Mock versus real"
-      subtitle="Generation (which model wrote the draft) and delivery (which Slack webhook) are separate. Each column sums to the totals above."
+      title="Activity by mode"
+      subtitle="Draft versions are grouped by their original generator. Slack attempts are grouped by delivery mode."
       icon="chart"
     >
-      <div className="grid gap-6 lg:grid-cols-2">
-        <table aria-label="Generation by mode" className="w-full text-sm">
+      <div className="grid min-w-0 gap-6 xl:grid-cols-2">
+        <div className="min-w-0 overflow-x-auto"><table aria-label="Generation by mode" className="w-full min-w-[460px] text-sm">
           <thead>
             <tr className="text-left text-xs text-slate-500">
               <th className="py-1">Drafts</th>
@@ -385,8 +270,8 @@ function ModeBreakdown({ m }: { m: MetricsDashboard }) {
               );
             })}
           </tbody>
-        </table>
-        <table aria-label="Delivery by mode" className="w-full text-sm">
+        </table></div>
+        <div className="min-w-0 overflow-x-auto"><table aria-label="Delivery by mode" className="w-full min-w-[460px] text-sm">
           <thead>
             <tr className="text-left text-xs text-slate-500">
               <th className="py-1">Slack</th>
@@ -414,10 +299,10 @@ function ModeBreakdown({ m }: { m: MetricsDashboard }) {
               );
             })}
           </tbody>
-        </table>
+        </table></div>
       </div>
       <p className="mt-3 text-xs text-slate-500">
-        Real messages delivered: {m.real_messages_delivered}. Mock deliveries never leave this app ({m.mock_messages_delivered}).
+        Slack recorded {m.real_messages_delivered} real handoffs and {m.mock_messages_delivered} simulations.
         &ldquo;Not recorded&rdquo; covers rows from before these fields existed.
       </p>
     </Card>

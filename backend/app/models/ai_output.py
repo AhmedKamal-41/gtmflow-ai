@@ -9,6 +9,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import Uuid
 
 from app.core.database import Base
+from app.core.workspace import WorkspaceRecord
 
 if TYPE_CHECKING:
     from app.models.ai_output_review import AIOutputReview
@@ -25,7 +26,7 @@ PURPOSE_OPERATIONAL = "operational"
 PURPOSE_ANNOTATION = "annotation"
 
 
-class AIOutput(Base):
+class AIOutput(WorkspaceRecord, Base):
     """One immutable generation or human edit of a lead's AI content.
 
     Every row is a distinct, identified revision -- ``id`` IS the exact

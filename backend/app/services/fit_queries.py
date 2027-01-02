@@ -85,6 +85,10 @@ def current_version_clause(profile: fit.RankingProfile | None):
     if profile is None or not profile.is_configured:
         return false()
     return and_(
+        select(Lead.id).where(
+            Lead.id == LeadFitScore.lead_id,
+            or_(Lead.ranking_changed_at.is_(None), Lead.ranking_changed_at <= LeadFitScore.created_at),
+        ).correlate(LeadFitScore).exists(),
         LeadFitScore.scorer_version == fit.SCORER_VERSION,
         LeadFitScore.normalization_version == fit.NORMALIZATION_VERSION,
         LeadFitScore.targeting_hash == profile.targeting_hash,

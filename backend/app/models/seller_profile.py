@@ -4,15 +4,16 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String
+from sqlalchemy import UniqueConstraint, JSON, Boolean, DateTime, ForeignKey, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import Uuid
 
 from app.core.database import Base
+from app.core.workspace import WorkspaceRecord
 
 
-class SellerProfile(Base):
-    """Immutable draft revisions for the single workspace's seller profile.
+class SellerProfile(WorkspaceRecord, Base):
+    """Immutable draft revisions for the current workspace's seller profile.
 
     Saving a draft does not activate it for generation or change fit scoring.
     The API only creates revisions; previous content remains available.
@@ -20,9 +21,10 @@ class SellerProfile(Base):
     """
 
     __tablename__ = "seller_profiles"
+    __table_args__ = (UniqueConstraint("workspace_id", "version", name="uq_seller_profiles_workspace_version"),)
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    version: Mapped[int] = mapped_column(Integer, nullable=False, unique=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
     profile: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     editor_label: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -31,7 +33,7 @@ class SellerProfile(Base):
     )
 
 
-class SellerProfileActivation(Base):
+class SellerProfileActivation(WorkspaceRecord, Base):
     """Append-only log of which seller-profile revision is active.
 
     The row with the highest ``sequence`` is the current state. A row with
@@ -43,9 +45,10 @@ class SellerProfileActivation(Base):
     """
 
     __tablename__ = "seller_profile_activations"
+    __table_args__ = (UniqueConstraint("workspace_id", "sequence", name="uq_seller_activations_workspace_sequence"),)
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    sequence: Mapped[int] = mapped_column(Integer, nullable=False, unique=True)
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
     seller_profile_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("seller_profiles.id"), nullable=True, index=True
     )

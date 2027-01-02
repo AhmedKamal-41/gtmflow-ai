@@ -29,7 +29,7 @@ export function PageHeader({
         </Link>
       )}
       <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="space-y-1.5">
+        <div className="min-w-0 space-y-1.5">
           {eyebrow && (
             <div className="text-xs font-semibold uppercase tracking-wider text-brand-600">
               {eyebrow}
@@ -45,7 +45,7 @@ export function PageHeader({
           )}
         </div>
         {actions && (
-          <div className="flex flex-none flex-wrap items-center gap-2">
+          <div className="flex max-w-full flex-wrap items-center gap-2">
             {actions}
           </div>
         )}

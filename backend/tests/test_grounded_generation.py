@@ -516,8 +516,9 @@ def test_generation_never_clears_blocks_or_incomplete_imports(client, db_session
 
     summary = client.post(f"/api/leads/{lead.id}/generate-summary")
     outreach = client.post(f"/api/leads/{lead.id}/generate-outreach")
-    assert summary.status_code == 200 and outreach.status_code == 200
-    restrictions = outreach.json()["input_snapshot"]["restrictions_at_generation"]
+    assert summary.status_code == 200 and outreach.status_code == 409
+    assert "blocked" in outreach.json()["detail"]
+    restrictions = summary.json()["input_snapshot"]["restrictions_at_generation"]
     assert restrictions["excluded"] is True
     assert len(restrictions["reasons"]) == 2
 

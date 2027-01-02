@@ -56,7 +56,8 @@ def _verify(client, code, email=EMAIL):
 def test_options_and_endpoints_are_off_by_default(app_client, outbox):
     client = app_client()
     assert client.get("/api/auth/options").json() == {
-        "self_signup": False, "guest_access": False, "email_delivery": "mock", "guest_can_edit": True}
+        "self_signup": False, "guest_access": False, "email_delivery": "mock", "guest_can_edit": True,
+        "password_recovery": True}
     assert _register(client).status_code == 403
     assert client.post("/api/auth/guest", json={}).status_code == 403
     assert _verify(client, "123456").status_code == 403
@@ -182,6 +183,8 @@ def test_invalid_role_setting_falls_back_to_read_only(app_client, configure, out
     ("/api/auth/register", {"email": EMAIL, "password": TEST_PASSWORD}),
     ("/api/auth/verify-email", {"email": EMAIL, "code": "123456"}),
     ("/api/auth/resend-code", {"email": EMAIL}),
+    ("/api/auth/forgot-password", {"email": EMAIL}),
+    ("/api/auth/reset-password", {"email": EMAIL, "code": "123456", "password": TEST_PASSWORD}),
     ("/api/auth/guest", {}),
 ])
 def test_public_account_endpoints_require_json_from_an_allowed_origin(app_client, enabled, outbox, path, body):
@@ -212,17 +215,29 @@ def test_each_guest_gets_a_fresh_short_session(app_client, enabled):
     assert "Max-Age=7200" in a.headers["set-cookie"]
     first.headers["X-CSRF-Token"] = a.json()["csrf_token"]
     assert first.get("/api/auth/session").json()["username"] == a.json()["username"]
-    assert first.post("/api/demo/run").status_code == 201  # mock-only server: guests can use the app
+    first_ids = {item["id"] for item in first.get("/api/inbox").json()["items"]}
+    second_ids = {item["id"] for item in second.get("/api/inbox").json()["items"]}
+    assert len(first_ids) == len(second_ids) == 10
+    assert not first_ids.intersection(second_ids)
 
 
-def test_guests_are_read_only_when_a_real_integration_is_configured(app_client, configure):
+def test_guest_actions_are_limited_to_sample_workflows(app_client, configure):
     configure(guest_access_enabled=True, slack_webhook_url="https://hooks.example.invalid/x")
     client = app_client()
+    assert client.get("/api/auth/options").json()["guest_can_edit"] is True
     info = client.post("/api/auth/guest", json={}).json()
+    assert client.post("/api/scoring/recalculate").status_code == 403  # CSRF still required
     client.headers["X-CSRF-Token"] = info["csrf_token"]
-    assert client.get("/api/metrics/dashboard").status_code == 200
-    refused = client.post("/api/demo/run")
-    assert refused.status_code == 403 and "read-only on this server" in refused.json()["detail"]
+    assert client.post("/api/scoring/recalculate").status_code == 200
+    assert client.post("/api/batches/upload", files={"file": (
+        "private.csv", b"company_name\nPrivate data\n", "text/csv")}).status_code == 403
+    for route in ("/api/demo/run", "/api/seller-profile", "/api/seller-profile/activate",
+                  "/api/seller-profile/deactivate", "/api/annotation/candidates/any/generate",
+                  "/api/pushes/any/resolve"):
+        refused = client.post(route, json={})
+        assert refused.status_code == 403, (route, refused.text)
+        assert "sample data" in refused.json()["detail"]
+    assert client.get("/api/inbox").json()["total"] == 10
     assert client.post("/api/auth/logout").status_code == 204
 
 
@@ -270,7 +285,8 @@ class FakeSMTP:
     def __exit__(self, *exc):
         return False
 
-    def starttls(self):
+    def starttls(self, *, context):
+        assert context.check_hostname
         self.calls.append("starttls")
 
     def login(self, user, password):
@@ -295,7 +311,7 @@ def test_smtp_delivery_uses_starttls_and_login(configure, monkeypatch, capsys):
 
 
 def test_smtp_failure_hides_server_details(configure, monkeypatch):
-    configure(smtp_host="smtp.example.invalid", smtp_password="secret-value")
+    configure(smtp_host="smtp.example.invalid", smtp_password="secret-value", email_from="no-reply@example.com")
 
     def refuse(*args, **kwargs):
         raise smtplib.SMTPAuthenticationError(535, b"bad credentials for secret-value")

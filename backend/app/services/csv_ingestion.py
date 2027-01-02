@@ -17,20 +17,27 @@ from __future__ import annotations
 
 import csv
 import io
+import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Iterator, TextIO
 
-KNOWN_COLUMNS: set[str] = {
-    "company_name",
-    "website",
-    "industry",
-    "contact_name",
-    "contact_email",
-    "contact_title",
-    "company_size",
-    "location",
-    "source",
-    "status",
+from app.core.contact_identity import normalize_email, normalize_status
+
+FIELD_LIMITS = {
+    "company_name": 255, "website": 255, "industry": 128,
+    "contact_name": 255, "contact_email": 255, "contact_title": 255,
+    "company_size": 64, "location": 255, "source": 64, "status": 32,
+}
+KNOWN_COLUMNS = set(FIELD_LIMITS)
+MAPPING_FIELDS = KNOWN_COLUMNS | {"notes", "description", "pain_points", "locality", "region", "country"}
+ALIASES = {
+    "company": "company_name", "business_name": "company_name", "organization": "company_name",
+    "organisation": "company_name", "account_name": "company_name", "email": "contact_email",
+    "email_address": "contact_email", "work_email": "contact_email", "contact": "contact_name",
+    "full_name": "contact_name", "job_title": "contact_title", "title": "contact_title",
+    "employees": "company_size", "employee_count": "company_size", "url": "website", "domain": "website",
+    "contact_status": "status", "subscription_status": "status",
 }
 REQUIRED_COLUMN = "company_name"
 
@@ -93,21 +100,78 @@ class StreamParseStats:
     total_rows: int = 0
     total_error_count: int = 0
     error_examples: list[RowError] = field(default_factory=list)
+    headers: list[str] = field(default_factory=list)
+    mapping: dict[str, str] = field(default_factory=dict)
+    sample_rows: list[dict[str, str]] = field(default_factory=list)
 
 
 def _normalize_header(name: str) -> str:
-    return name.strip().lower().replace(" ", "_").replace("-", "_")
+    return re.sub(r"[\s-]+", "_", name.strip().casefold())
 
 
-def _normalize_cell(value: str | None) -> str | None:
-    if value is None:
-        return None
-    stripped = value.strip()
-    return stripped or None
+def parse_mapping(raw: str | None) -> dict[str, str]:
+    if not raw:
+        return {}
+
+    def unique(pairs):
+        if len({key for key, _ in pairs}) != len(pairs):
+            raise CSVValidationError("A source column was mapped twice.")
+        return dict(pairs)
+
+    try:
+        value = json.loads(raw, object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise CSVValidationError("Column mapping must be a JSON object.") from None
+    if not isinstance(value, dict) or any(
+            not isinstance(target, str) or (target and target not in MAPPING_FIELDS) for target in value.values()):
+        raise CSVValidationError("Map each source column to a supported lead field or leave it blank.")
+    return value
 
 
-def _is_blank_row(row: list[str]) -> bool:
-    return not row or all(not (cell or "").strip() for cell in row)
+def _resolve_columns(headers: list[str], mapping: dict[str, str], stats: StreamParseStats) -> list[str]:
+    names = [_normalize_header(name) for name in headers]
+    if not names or any(not name or "\x00" in name for name in names):
+        raise CSVValidationError("Every column needs a header.")
+    if len(names) != len(set(names)):
+        raise CSVValidationError("Duplicate column headers. Give each column a unique name.")
+    if mapping.keys() - set(headers):
+        raise CSVValidationError("The mapping refers to a column that is missing from this file.")
+    stats.headers = headers
+    # An exact match or explicit mapping wins over an alias. Unknown columns
+    # stay in cleaned_data for existing callers unless explicitly ignored.
+    selected = {header: mapping.get(header, name if name in MAPPING_FIELDS else "")
+                for header, name in zip(headers, names)}
+    targets = [t for t in selected.values() if t]
+    if len(targets) != len(set(targets)):
+        raise CSVValidationError("Two columns map to the same lead field. Choose only one source per field.")
+    used = set(targets)
+    for header, name in zip(headers, names):
+        alias = ALIASES.get(name)
+        if header not in mapping and alias and alias not in used:
+            selected[header] = alias
+            used.add(alias)
+    stats.mapping = selected
+    return [selected[header] or ("" if header in mapping else name) for header, name in zip(headers, names)]
+
+
+def _validate(row: list[str], columns: list[str]) -> CleanedLead:
+    if len(row) != len(columns):
+        raise CSVValidationError(f"Expected {len(columns)} columns, found {len(row)}.", "row")
+    if any("\x00" in cell for cell in row):
+        raise CSVValidationError("Remove the invalid null character.", "row")
+    cleaned = {key: cell.strip() or None for key, cell in zip(columns, row) if key}
+    if not cleaned.get(REQUIRED_COLUMN):
+        raise CSVValidationError("company_name is required. Map a column with company names.", REQUIRED_COLUMN)
+    for key, limit in FIELD_LIMITS.items():
+        if key != "status" and len(cleaned.get(key) or "") > limit:
+            raise CSVValidationError(f"Use at most {limit} characters.", key)
+    try:
+        cleaned["contact_email"] = normalize_email(cleaned.get("contact_email"))
+    except ValueError:
+        raise CSVValidationError("Enter a valid email address or leave it blank.", "contact_email") from None
+    cleaned["status"] = normalize_status(cleaned.get("status"))
+    extras = {k: v for k, v in cleaned.items() if k not in KNOWN_COLUMNS and v is not None}
+    return CleanedLead(**{k: cleaned.get(k) for k in KNOWN_COLUMNS}, cleaned_data=extras or None)
 
 
 def iter_cleaned_leads(
@@ -116,84 +180,44 @@ def iter_cleaned_leads(
     max_rows: int | None = DEFAULT_MAX_ROWS,
     max_error_examples: int = DEFAULT_MAX_ERROR_EXAMPLES,
     stats: StreamParseStats | None = None,
+    mapping: dict[str, str] | None = None,
+    preview: bool = False,
 ) -> Iterator[CleanedLead]:
-    """True streaming parse: reads directly from `file_obj` (text mode) via
-    `csv.reader`, which streams lines itself -- never materializes the
-    whole file or the whole row list. Yields one valid `CleanedLead` at a
-    time; invalid rows are counted into `stats` and skipped, not yielded.
-
-    Raises immediately (before yielding anything) for an empty file, blank
-    header, or missing required column; raises mid-stream if `max_rows` is
-    exceeded -- in both cases the caller sees a clean `CSVValidationError`,
-    never a silently truncated result.
-    """
+    """Stream validated rows. Preview permits remapping an unknown company header."""
     if stats is None:
         stats = StreamParseStats()
-
-    reader = csv.reader(file_obj)
+    reader = csv.reader(file_obj, strict=True)
     try:
-        header_row = next(reader)
-    except StopIteration:
-        raise CSVValidationError("CSV file is empty.") from None
-    if _is_blank_row(header_row):
-        raise CSVValidationError("CSV file is empty.")
-
-    header = [_normalize_header(c) for c in header_row]
-    if REQUIRED_COLUMN not in header:
-        raise CSVValidationError(
-            f"Required column '{REQUIRED_COLUMN}' is missing.",
-            field_name=REQUIRED_COLUMN,
-        )
-
-    for offset, row in enumerate(reader):
-        row_number = offset + 2  # header was line 1
-        if _is_blank_row(row):
-            continue
-        stats.total_rows += 1
-        if max_rows is not None and stats.total_rows > max_rows:
-            raise CSVValidationError(
-                f"CSV has more than {max_rows} data rows. Split it into "
-                "smaller files, or use the PDL curation CLI for bulk "
-                "imports (see backend/app/pdl/cli.py)."
-            )
-
-        cells = list(row) + [""] * (len(header) - len(row))
-        mapped = dict(zip(header, cells))
-        cleaned = {k: _normalize_cell(v) for k, v in mapped.items()}
-
-        company_name = cleaned.get(REQUIRED_COLUMN)
-        if not company_name:
-            stats.total_error_count += 1
-            if len(stats.error_examples) < max_error_examples:
-                stats.error_examples.append(
-                    RowError(
-                        row_number=row_number,
-                        field=REQUIRED_COLUMN,
-                        message="company_name is required",
-                    )
-                )
-            continue
-
-        extras = {
-            k: v
-            for k, v in cleaned.items()
-            if k not in KNOWN_COLUMNS and v is not None
-        }
-        cleaned_data: dict[str, Any] | None = extras or None
-
-        yield CleanedLead(
-            company_name=company_name,
-            website=cleaned.get("website"),
-            industry=cleaned.get("industry"),
-            contact_name=cleaned.get("contact_name"),
-            contact_email=cleaned.get("contact_email"),
-            contact_title=cleaned.get("contact_title"),
-            company_size=cleaned.get("company_size"),
-            location=cleaned.get("location"),
-            source=cleaned.get("source"),
-            status=cleaned.get("status"),
-            cleaned_data=cleaned_data,
-        )
+        headers = next(reader, None)
+        if not headers:
+            raise CSVValidationError("CSV file is empty.")
+        columns = _resolve_columns(headers, mapping or {}, stats)
+        if REQUIRED_COLUMN not in columns and not preview:
+            raise CSVValidationError("Required column 'company_name' is missing.", REQUIRED_COLUMN)
+        while True:
+            row_number = reader.line_num + 1
+            row = next(reader, None)
+            if row is None:
+                break
+            if not any(cell.strip() for cell in row):
+                continue
+            stats.total_rows += 1
+            if max_rows is not None and stats.total_rows > max_rows:
+                raise CSVValidationError(f"CSV has more than {max_rows} data rows. Split it into smaller files.")
+            if preview and len(stats.sample_rows) < 5:
+                stats.sample_rows.append({h: row[i] if i < len(row) else "" for i, h in enumerate(headers)})
+            try:
+                cleaned = _validate(row, columns)
+            except CSVValidationError as error:
+                stats.total_error_count += 1
+                if len(stats.error_examples) < max_error_examples:
+                    stats.error_examples.append(RowError(row_number, error.field_name or "row", error.message))
+                continue
+            yield cleaned
+    except csv.Error:
+        raise CSVValidationError(f"Could not parse row {reader.line_num}. Check field size and quotation marks.") from None
+    except UnicodeDecodeError:
+        raise CSVValidationError("CSV file must be UTF-8 encoded.") from None
 
 
 def parse_csv(

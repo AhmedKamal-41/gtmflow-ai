@@ -75,9 +75,9 @@ def test_inbox_ranks_hot_first_and_tracks_each_stage(operator):
     scores = [item["score"] for item in page["items"]]
     assert scores == sorted(scores, reverse=True)
     leads = _by_company(page)
-    assert leads["Loopline Software"]["stage"] == "sent"  # approved and delivered by the demo
+    assert leads["Loopline Software"]["stage"] == "simulated"
     assert leads["Loopline Software"]["ranking_reason"].startswith("Target-customer fit: matches industry")
-    assert page["counts"]["sent"] == 2 and page["counts"]["needs_draft"] == 8
+    assert page["counts"]["simulated"] == 2 and page["counts"]["sent"] == 0 and page["counts"]["needs_draft"] == 8
 
     cold = [item for item in page["items"] if item["priority"] == "Cold"]
     to_review, to_approve, to_reject = cold[0]["id"], cold[1]["id"], cold[2]["id"]
@@ -118,12 +118,13 @@ def test_inbox_filters_and_counts(operator):
     assert operator.get("/api/inbox?stage=bogus").status_code == 422
 
 
-def test_viewers_can_read_the_inbox(app_client, db_session_factory, operator):
+def test_viewers_can_only_read_their_own_inbox(app_client, db_session_factory, operator):
     operator.post("/api/demo/run")
     create_test_user(db_session_factory, "vera", role="viewer")
     viewer = app_client()
     sign_in(viewer, "vera")
-    assert viewer.get("/api/inbox").json()["total"] == 10
+    assert operator.get("/api/inbox").json()["total"] == 10
+    assert viewer.get("/api/inbox").json()["total"] == 0
 
 
 # ------------------------------------------------------------ drafting model
@@ -193,14 +194,63 @@ def test_probe_sends_the_key_only_as_a_bearer_header(configure, monkeypatch):
     assert "probe-secret" not in str(status_module.ai_status())
 
 
-@pytest.mark.parametrize("changes, safe", [
-    ({"use_mock_ai": True, "slack_webhook_url": ""}, True),
-    ({"use_mock_ai": False, "ai_provider": "qwen3-4b-lora-v1", "slack_webhook_url": ""}, True),
-    ({"use_mock_ai": False, "ai_provider": "openai", "slack_webhook_url": ""}, False),
-    ({"use_mock_ai": True, "slack_webhook_url": "https://hooks.example.invalid/x"}, False),
-])
-def test_guest_safe_excludes_paid_ai_and_real_slack(changes, safe):
-    assert config.Settings(**{**config.settings.__dict__, **changes}).guest_safe is safe
+@pytest.mark.parametrize("provider", ["openai", "qwen3-4b-lora-v1"])
+def test_guests_use_local_drafts_and_simulated_slack_even_with_real_providers(
+        app_client, configure, provider, monkeypatch, db_session_factory):
+    from dataclasses import replace
+
+    from sqlalchemy import select
+
+    from app.models import User
+    from app.services import integration_push, signup
+
+    patched = configure(guest_access_enabled=True, use_mock_ai=False, ai_provider=provider,
+                        lora_fallback_to_mock=True, lora_inference_base_url="http://127.0.0.1:8001/v1",
+                        openai_api_key="test-only", slack_webhook_url="https://hooks.example.invalid/x")
+    monkeypatch.setattr(signup, "settings", patched)
+    monkeypatch.setattr(status_module, "fine_tuned_reachable", lambda: pytest.fail("Guest model probe"))
+    monkeypatch.setattr(client_module, "OpenAIClient", lambda *a, **k: pytest.fail("Hosted guest drafting"))
+    guest = app_client()
+    response = guest.post("/api/auth/guest", json={})
+    assert response.status_code == 200, response.text
+    info = response.json()
+    guest.headers["X-CSRF-Token"] = info["csrf_token"]
+    with db_session_factory() as session:
+        user_id = session.scalar(select(User.id).where(User.username == info["username"]))
+    # Even an operator webhook accidentally assigned to this guest is inert.
+    monkeypatch.setattr(integration_push, "settings", replace(patched, slack_workspace_id=str(user_id)))
+    deliver = integration_push.send_slack_payload
+    webhooks = []
+
+    def capture(webhook, payload):
+        webhooks.append(webhook)
+        assert not webhook
+        return deliver(webhook, payload)
+
+    monkeypatch.setattr(integration_push, "send_slack_payload", capture)
+    status = guest.get("/api/ai/status").json()
+    assert status["mode"] == "mock" and not status["fine_tuned_selected"] and not status["fallback_enabled"]
+    assert not status["fine_tuned_connected"] and "Guest" in status["detail"]
+    [lead] = guest.get("/api/inbox?priority=Hot&stage=needs_draft").json()["items"]
+    path = f"/api/leads/{lead['id']}"
+    assert guest.post(f"{path}/fit-score").status_code == 201
+    assert guest.post(f"{path}/generate-summary").json()["model_used"] == "mock"
+    draft = guest.post(f"{path}/generate-outreach").json()
+    assert draft["model_used"] == "mock" and draft["seller_profile_kind"] == "demo"
+    edit = guest.post(f"{path}/ai-outputs/{draft['id']}/revisions", json={
+        "expected_content_hash": draft["content_hash"],
+        "content": {**draft["content"], "subject": "A quick question about the demo"},
+    })
+    assert edit.status_code == 201, edit.text
+    revised = edit.json()
+    assert guest.post(f"{path}/approve-outreach", json={
+        "ai_output_id": revised["id"], "content_hash": revised["content_hash"],
+        "acknowledged_quality_flags": sorted({flag["code"] for flag in revised["quality_flags"]}),
+    }).status_code == 200
+    result = guest.post(f"{path}/push", json={})
+    assert result.status_code == 200, result.text
+    assert result.json()["status"] == "mock_success" and result.json()["delivery_mode"] == "mock"
+    assert webhooks == [""]
 
 
 def test_a_changed_input_makes_the_draft_outdated_not_ready(operator, db_session):

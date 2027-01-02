@@ -85,18 +85,11 @@ def test_upload_returns_row_errors_for_mixed_csv(client: TestClient) -> None:
     assert detail.json()["status"] == "uploaded"  # at least one valid row
 
 
-def test_upload_all_invalid_rows_marks_batch_failed(client: TestClient) -> None:
-    raw = "company_name,industry\n,Tech\n,Health\n"
-    response = _upload(client, raw)
-    assert response.status_code == 201
-    body = response.json()
-    assert body["valid_rows"] == 0
-    assert body["invalid_rows"] == 2
-
-    detail = client.get(f"/api/batches/{body['batch_id']}")
-    assert detail.json()["status"] == "failed"
-    assert detail.json()["total_leads"] == 2
-    assert detail.json()["processed_leads"] == 0
+def test_upload_all_invalid_rows_rejected_before_creating_batch(client: TestClient) -> None:
+    response = _upload(client, "company_name,industry\n,Tech\n,Health\n")
+    assert response.status_code == 422
+    assert "No valid leads" in response.json()["detail"]
+    assert client.get("/api/batches").json()["total"] == 0
 
 
 def test_upload_missing_required_column_returns_400(client: TestClient) -> None:
@@ -164,13 +157,8 @@ def test_upload_creates_batch_uploaded_workflow_event(
     assert data["invalid_rows"] == 0
 
 
-def test_header_only_csv_returns_failed_batch(client: TestClient) -> None:
+def test_header_only_csv_rejected_before_creating_batch(client: TestClient) -> None:
     response = _upload(client, "company_name,industry\n", batch_name="empty")
-    assert response.status_code == 201
-    body = response.json()
-    assert body["total_rows"] == 0
-    assert body["valid_rows"] == 0
-    assert body["invalid_rows"] == 0
-    assert body["errors"] == []
-    detail = client.get(f"/api/batches/{body['batch_id']}").json()
-    assert detail["status"] == "failed"
+    assert response.status_code == 422
+    assert "data row" in response.json()["detail"]
+    assert client.get("/api/batches").json()["total"] == 0

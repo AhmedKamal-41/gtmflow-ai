@@ -43,6 +43,7 @@ from app.services.draft_review import (
     REVIEWER_LABEL,  # noqa: F401 -- kept importable for existing callers
     ReviewError,
     apply_review,
+    lock_draft_lead,
     resolve_reviewable_draft,
     review_state,
 )
@@ -64,9 +65,11 @@ def _require_lead(session: Session, lead_id: UUID) -> Lead:
 def _review(session: Session, lead_id: UUID, output_id: UUID, displayed_hash: str,
             decision: str, reason: str | None,
             acknowledged_flags: list[str] | None = None) -> OutreachReviewResponse:
-    lead = _require_lead(session, lead_id)
+    lead = lock_draft_lead(session, lead_id)
+    if lead is None:
+        raise HTTPException(status_code=404, detail="Lead not found")
     try:
-        output = resolve_reviewable_draft(session, lead, output_id, displayed_hash)
+        output = resolve_reviewable_draft(session, lead, output_id, displayed_hash, decision=decision)
     except ReviewError as error:
         raise HTTPException(status_code=error.status_code, detail=error.detail) from None
     acknowledged = None

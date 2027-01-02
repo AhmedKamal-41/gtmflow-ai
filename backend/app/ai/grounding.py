@@ -179,6 +179,8 @@ def build_grounded_context(
             ],
             "exclusions": list(content.get("exclusions", [])),
         }
+        if task == "outreach_email" and content.get("signature"):
+            seller_block["signature"] = content["signature"]
 
     return {
         "context_version": GROUNDED_CONTEXT_VERSION,
@@ -344,7 +346,12 @@ def _text_checks(ctx: dict[str, Any], texts: list[tuple[str, str]]) -> list[dict
         [c["claim"] for c in seller.get("approved_claims", [])] + structured
     ))
     for field, text in texts:
-        for email in _EMAIL.findall(text or ""):
+        # Seller contact details are allowed only in the supplied signature.
+        signature = seller.get("signature")
+        checked = text
+        if field == "email_body" and signature and text.rstrip().endswith("\n" + signature):
+            checked = text.rstrip().removesuffix(signature)
+        for email in _EMAIL.findall(checked or ""):
             if email.lower() not in supplied_emails:
                 details.append({"code": "unsupplied_email_address", "field": field,
                                 "value": _clean(_mask_email(email))})

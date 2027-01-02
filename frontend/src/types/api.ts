@@ -188,13 +188,29 @@ export type UploadResponseError = {
   message: string;
 };
 
-export type UploadResponse = {
-  batch_id: string;
-  batch_name: string | null;
+export type CSVMapping = Record<string, string>;
+export type DuplicatePolicy = "skip" | "merge";
+
+type ImportCounts = {
+  duplicate_rows: number;
   total_rows: number;
   valid_rows: number;
   invalid_rows: number;
   errors: UploadResponseError[];
+};
+
+export type ImportPreview = ImportCounts & {
+  headers: string[];
+  mapping: CSVMapping;
+  sample_rows: Record<string, string>[];
+};
+
+export type UploadResponse = ImportCounts & {
+  batch_id: string;
+  batch_name: string | null;
+  inserted_rows: number;
+  skipped_rows: number;
+  merged_rows: number;
 };
 
 export type PushResponse = IntegrationPush;
@@ -320,6 +336,8 @@ export type LeadFitScore = {
   // profile's -- shown as outdated, never used as the current ranking.
   is_current: boolean;
   explanation: string;
+  strongest_match?: string | null;
+  missing_fields?: string[];
   summary: CriteriaSummary;
   criteria: FitCriterion[];
   // CURRENT readiness/eligibility, recomputed from live lead, batch,
@@ -422,6 +440,20 @@ export type BatchFitScoreRunSummary = {
 };
 
 export type MetricsDashboard = {
+  lead_counts: {
+    drafted: number;
+    pending_review: number;
+    approved: number;
+    rejected: number;
+    outdated: number;
+    sent: number;
+    simulated: number;
+    contacted: number;
+    replied: number;
+    converted: number;
+    replied_after_contact: number;
+    reply_rate: number;
+  };
   total_leads_uploaded: number;
   total_leads_processed: number;
   hot_leads: number;
@@ -489,6 +521,7 @@ export type SellerProfileContent = {
   product_name: string;
   value_proposition: string;
   target_customer: string;
+  signature?: string;
   capabilities: string[];
   proof_points: { claim: string; source: string }[];
   exclusions: string[];

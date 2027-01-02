@@ -13,8 +13,11 @@ import time
 import httpx
 
 from app.ai.client import AIConfigError
+from app.ai.mock_client import MockAIClient, SampleClient
 from app.ai.lora_client import ADAPTER_REVISION, BASE_MODEL, PROVIDER, validate_base_url
+from app.core.actor import current_actor
 from app.core.config import settings
+from app.models.auth import ROLE_GUEST
 
 PROBE_TIMEOUT_SECONDS = 3.0
 PROBE_CACHE_SECONDS = 30.0
@@ -55,9 +58,13 @@ def clear_probe_cache() -> None:
 
 def ai_status() -> dict:
     """Plain-language description of the drafting model."""
-    fine_tuned_selected = not settings.use_mock_ai and settings.ai_provider == PROVIDER
+    guest = current_actor().role == ROLE_GUEST
+    fine_tuned_selected = not guest and not settings.use_mock_ai and settings.ai_provider == PROVIDER
     reachable = fine_tuned_reachable() if fine_tuned_selected else False
-    if settings.use_mock_ai:
+    if guest:
+        mode, label = "mock", MOCK_LABEL
+        detail = "Guest drafts use a built-in template. No data is sent to an AI provider."
+    elif settings.use_mock_ai:
         mode, label = "mock", MOCK_LABEL
         detail = "Drafts come from a built-in demo generator. Connect the fine-tuned model to get real drafts."
     elif fine_tuned_selected and reachable:
@@ -69,10 +76,21 @@ def ai_status() -> dict:
     elif fine_tuned_selected:
         mode, label = "unavailable", FINE_TUNED_LABEL
         detail = "The fine-tuned model is offline. Drafting is paused until its server is back."
-    else:
+    elif settings.ai_provider == "openai" and settings.openai_api_key.strip():
         mode, label = "openai", "OpenAI (gpt-4o-mini)"
         detail = "Drafts are written by OpenAI's hosted model."
+    else:
+        mode, label = "unavailable", "Drafting is unavailable"
+        detail = "Check the drafting provider and credentials before creating drafts."
+    if mode == "mock":
+        model = SampleClient.model_revision if guest else MockAIClient.model_revision
+    elif fine_tuned_selected:
+        model = settings.lora_served_model
+    else:
+        model = "gpt-4o-mini" if settings.ai_provider == "openai" else "unavailable"
     return {
+        "model": model,
+        "fallback_active": fine_tuned_selected and mode == "mock",
         "mode": mode,
         "label": label,
         "detail": detail,

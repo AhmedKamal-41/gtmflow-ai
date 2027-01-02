@@ -118,7 +118,7 @@ describe("review workspace", () => {
     // The honest-identity note now lives in the "Technical details" review record.
     expect(screen.getByText(/Each review records the signed-in account/)).toHaveTextContent("local-demo-unauthenticated");
     expect(screen.getByLabelText("Source freshness")).toHaveTextContent("reported acquisition 2025-07-28");
-    expect(screen.getByRole("button", { name: "Push to Slack" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Preview Slack handoff" })).toBeDisabled();
   });
 
   it("enables push only when the approval applies to the exact draft", async () => {
@@ -130,7 +130,7 @@ describe("review workspace", () => {
     });
     render(<LeadDetailPage />);
     expect(await screen.findByText(/The approval applies to this exact draft/)).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByRole("button", { name: "Push to Slack" })).toBeEnabled());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Preview Slack handoff" })).toBeEnabled());
   });
 
   it("rejects only with a reason and sends the exact draft and content hash", async () => {
@@ -232,5 +232,39 @@ describe("runtime quality flags (Phase 10)", () => {
     const approve = await screen.findByRole("button", { name: /approve outreach/i });
     expect(screen.queryByLabelText("I reviewed the quality flags")).not.toBeInTheDocument();
     expect(approve).toBeEnabled();
+  });
+});
+
+describe("reviewing saved revisions", () => {
+  it("preserves edits after a concurrent change and leaves a safe path back", async () => {
+    fake.state.revise = () => Promise.reject(new api.APIError(409, "Conflict", "A newer draft exists."));
+    render(<LeadDetailPage />);
+    fireEvent.click(await screen.findByText("Edit draft"));
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "My saved work in progress" } });
+    expect(screen.queryByText("Approve outreach")).toBeNull();
+    expect(screen.getByText("Regenerate draft").closest("button")).toBeDisabled();
+    expect(screen.getByText("Refresh").closest("button")).toBeDisabled();
+    await act(async () => fireEvent.click(screen.getByText("Save as new revision")));
+    expect(screen.getByLabelText("Body")).toHaveValue("My saved work in progress");
+    expect(screen.getByText("Save as new revision").closest("button")).toBeDisabled();
+    expect(screen.getByText("Discard and reload")).toBeVisible();
+  });
+
+  it("blocks approval for placeholders and shows the historical source value", async () => {
+    fake.state.draft = { ...DRAFT, input_snapshot: { lead_facts: [{ id: "fact-company_name", value: "Original Clinic" }] },
+      quality_flags: [{ code: "placeholder_text", field: "email_body", match: "[Your Name]", severity: "review" }] };
+    render(<LeadDetailPage />);
+    expect(await screen.findByText("Original Clinic")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Approve outreach" })).toBeDisabled();
+    expect(screen.queryByLabelText("I reviewed the quality flags")).toBeNull();
+  });
+
+  it("never offers to copy, approve or push a different version", async () => {
+    fake.state.reviewState = reviewState({ draft_id: "elsewhere", status: "approved", approval_applicable: true });
+    render(<LeadDetailPage />);
+    expect(await screen.findByText(/draft changed/i)).toBeVisible();
+    expect(screen.queryByText("Copy body")).toBeNull();
+    expect(screen.getByRole("button", { name: "Approve outreach" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Preview Slack handoff" })).toBeDisabled();
   });
 });

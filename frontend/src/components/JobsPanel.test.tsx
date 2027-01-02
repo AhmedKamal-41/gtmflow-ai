@@ -23,6 +23,8 @@ vi.mock("@/lib/api", async () => {
   const page = (items: unknown[]) => ({ items, total: items.length, limit: 10, offset: 0, has_more: false });
   return {
     ...actual,
+    getDraftEligibility: vi.fn(() => Promise.resolve({ total: 4, eligible_count: 1, existing_drafts: 2,
+      blocked: 1, incomplete: false })),
     listBatchJobs: vi.fn((batchId: string) => {
       if (fake.hold && batchId === "slow") return new Promise((resolve) => { fake.hold = resolve; });
       return Promise.resolve(page(fake.pages.length > 1 ? fake.pages.shift()! : fake.pages[0] ?? []));
@@ -46,12 +48,32 @@ describe("JobsPanel", () => {
   it("queues a job and reports a deduplicated request honestly", async () => {
     fake.created = [job({ status: "queued" }), job({ deduplicated: true })];
     render(<JobsPanel batchId="batch-1" />);
-    await screen.findByText("No jobs for this batch yet.");
+    await screen.findByText("No jobs for this import yet.");
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Rank all leads" })));
     expect(api.createBatchJob).toHaveBeenLastCalledWith("batch-1", "fit_score");
-    expect(screen.getByRole("status")).toHaveTextContent("Rank all leads: queued.");
+    expect(screen.getByRole("status")).toHaveTextContent("Rank all leads queued.");
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Rank all leads" })));
     expect(screen.getByRole("status")).toHaveTextContent("already queued or running");
+  });
+
+  it("shows eligibility and requires confirmation before regenerating only existing drafts", async () => {
+    render(<JobsPanel batchId="batch-1" />);
+    expect(await screen.findByText("1 eligible for new drafts · 2 existing drafts · 1 blocked")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Regenerate existing drafts (2)" }));
+    expect(screen.getByText(/fresh review and approval/)).toBeInTheDocument();
+    expect(api.createBatchJob).not.toHaveBeenCalled();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Confirm regeneration" })));
+    expect(api.createBatchJob).toHaveBeenCalledWith("batch-1", "generate_outreach", { regenerate: true });
+  });
+
+  it("blocks an empty drafting queue and allows retry of a failed eligibility check", async () => {
+    vi.mocked(api.getDraftEligibility).mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce({ total: 3, eligible_count: 0, existing_drafts: 3, blocked: 0, incomplete: false });
+    render(<JobsPanel batchId="batch-1" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Retry eligibility check" }));
+    await screen.findByText(/0 eligible for new drafts/);
+    expect(screen.getByRole("button", { name: "Generate outreach drafts" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Regenerate existing drafts (3)" })).toBeEnabled();
   });
 
   it("polls while a job is active and stops once it finishes", async () => {
@@ -61,14 +83,16 @@ describe("JobsPanel", () => {
       [job({ counts: { pending: 0, succeeded: 3, blocked: 1 }, done_items: 4, progress_pct: 100 })],
       [job({ status: "completed", counts: { pending: 0, succeeded: 3, blocked: 1 }, done_items: 4, progress_pct: 100 })],
     ];
-    render(<JobsPanel batchId="batch-1" pollMs={1000} />);
+    const onComplete = vi.fn();
+    render(<JobsPanel batchId="batch-1" pollMs={1000} onComplete={onComplete} />);
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "50");
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "100");
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(screen.getByLabelText("Job Rank all leads")).toHaveTextContent("completed · 4/4");
-    expect(screen.getByLabelText("Job Rank all leads")).toHaveTextContent("succeeded 3 · blocked 1");
+    expect(screen.getByLabelText("Job Rank all leads")).toHaveTextContent("3 succeeded · 0 skipped · 1 blocked · 0 failed");
+    expect(onComplete).toHaveBeenCalledOnce();
     const calls = vi.mocked(api.listBatchJobs).mock.calls.length;
     await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
     expect(vi.mocked(api.listBatchJobs).mock.calls.length).toBe(calls); // no polling when idle
@@ -83,9 +107,10 @@ describe("JobsPanel", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Cancellation requested.");
   });
 
-  it("disables the push job for an incomplete import", async () => {
+  it("offers no bulk Slack job and pauses work on incomplete imports", async () => {
     render(<JobsPanel batchId="batch-1" batchIncomplete />);
-    expect(await screen.findByRole("button", { name: "Push approved Hot leads" })).toBeDisabled();
+    expect(await screen.findByRole("button", { name: "Generate summaries" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /Push approved Hot leads/ })).not.toBeInTheDocument();
   });
 
   it("ignores a late response for a batch it no longer shows", async () => {
@@ -95,7 +120,7 @@ describe("JobsPanel", () => {
     rerender(<JobsPanel batchId="batch-2" />);
     await screen.findByLabelText("Job Generate summaries");
     await act(async () => { fake.hold?.({ items: [job({ job_type: "push_hot" })], total: 1, limit: 10, offset: 0, has_more: false }); });
-    expect(screen.queryByLabelText("Job Push approved Hot leads")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Job Previous Slack handoff")).not.toBeInTheDocument();
     expect(screen.getByLabelText("Job Generate summaries")).toBeInTheDocument();
   });
 });

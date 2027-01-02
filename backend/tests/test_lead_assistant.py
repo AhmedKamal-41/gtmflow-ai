@@ -133,7 +133,7 @@ def test_refined_search_preserves_inspected_evidence_across_rounds(client, monke
         call("inspect_leads", {"lead_ids": [second]}),
         call("propose_leads", {"lead_ids": [second, first]}),
     ])
-    body = plan(client, batch, request="Inspect both sectors", max_leads=2).json()
+    body = plan(client, batch, request="Inspect all eligible leads", max_leads=2).json()
     assert body["status"] == "proposed"
     assert [row["id"] for row in body["leads"]] == [second, first]
     assert all(row["evidence"] and row["unknowns"] for row in body["leads"])
@@ -291,11 +291,22 @@ def test_guest_cannot_trigger_paid_planning_even_with_a_self_hosted_drafting_mod
     guest = app_client()
     auth = guest.post("/api/auth/guest", json={}).json()
     guest.headers["X-CSRF-Token"] = auth["csrf_token"]
-    assert plan(guest, batch).status_code == 200
+    assert plan(guest, batch).status_code == 404
+    [sample] = guest.get("/api/batches").json()["items"]
+    assert sample["total_leads"] == 10
+    batch = sample["id"]
+    assert plan(guest, batch, "Find Hot SaaS leads").status_code == 200
     configure(monkeypatch, guest_access_enabled=True, use_mock_ai=False,
               ai_provider="qwen3-4b-lora-v1", agent_provider="openai", openai_api_key="test-only")
-    assert guest.get("/api/assistant/status").json()["can_run"] is False
-    assert plan(guest, batch).status_code == 403
+    monkeypatch.setattr(tool_calling, "OpenAIClient", lambda *a, **k: pytest.fail("Hosted guest planning"))
+    status = guest.get("/api/assistant/status").json()
+    assert status["can_run"] and status["configured"] and status["mode"] == "mock"
+    response = plan(guest, batch, "Find Hot SaaS leads")
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["mode"] == "mock" and result["usage"] == {} and result["leads"]
+    assert all(lead["priority"] == "Hot" and lead["industry"] == "SaaS" for lead in result["leads"])
+    assert client.get("/api/assistant/status").json()["mode"] == "openai"
 
 
 def test_mock_override_and_missing_key_fail_closed(monkeypatch):

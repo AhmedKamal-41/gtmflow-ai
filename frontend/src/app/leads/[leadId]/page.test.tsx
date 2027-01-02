@@ -167,8 +167,8 @@ vi.mock("@/lib/api", async () => {
     ),
     getReviewState: vi.fn((leadId: string) =>
       Promise.resolve({
-        lead_id: leadId, status: "approved", draft_id: null, draft_content_hash: null,
-        draft_origin: null, draft_parent_output_id: null, approval_applicable: true,
+        lead_id: leadId, status: "pending", draft_id: OLD_OUTREACH_DRAFT.id, draft_content_hash: OLD_OUTREACH_DRAFT.content_hash,
+        draft_origin: null, draft_parent_output_id: null, approval_applicable: false,
         delivery_blockers: [], email_blockers: [], blocker_explanations: {}, latest_review: null,
         source: { batch_source: "pdl_import", provider: null, source_snapshot_id: null,
           reported_acquisition_date: null, retrieved_at: null, license: null, freshness_note: "fixture" },

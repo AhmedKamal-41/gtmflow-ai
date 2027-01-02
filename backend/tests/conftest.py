@@ -16,6 +16,18 @@ os.environ["LORA_INFERENCE_API_KEY"] = ""
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 # Phase 12: the test client talks plain http, and hashing cost is kept low.
 os.environ["SESSION_COOKIE_SECURE"] = "false"
+os.environ["ALLOW_TEST_EMAIL"] = "true"
+os.environ["SMTP_HOST"] = ""
+os.environ["SMTP_USERNAME"] = ""
+os.environ["SMTP_PASSWORD"] = ""
+os.environ["EMAIL_FROM"] = ""
+# Browser acceptance uses a real SMTP conversation with a disposable inbox.
+# Keep the socket guard active and allow only this fixed loopback receiver.
+if os.environ.get("GTMFLOW_TEST_LOOPBACK_MAIL") == "1":
+    os.environ.update(SMTP_HOST="127.0.0.1", SMTP_PORT="18025", EMAIL_FROM="demo@example.test",
+                      SMTP_STARTTLS="false", ALLOW_TEST_EMAIL="false")
+os.environ.setdefault("SELF_SIGNUP_ENABLED", "false")
+os.environ.setdefault("GUEST_ACCESS_ENABLED", "false")
 os.environ["PASSWORD_HASH_N"] = "1024"
 # Workstation proxy settings must not divert the transport-guard test or
 # loopback HTTP checks. No test uses an external proxy or alternate API.
@@ -124,9 +136,22 @@ def db_engine() -> Iterator[Engine]:
 
 @pytest.fixture()
 def db_session_factory(db_engine: Engine) -> sessionmaker[Session]:
-    return sessionmaker(
-        bind=db_engine, autoflush=False, autocommit=False, future=True
-    )
+    from sqlalchemy import event
+    from app.core.actor import current_actor
+    from app.core.workspace import WorkspaceRecord
+    factory = sessionmaker(bind=db_engine, autoflush=False, autocommit=False, future=True)
+    # Fixtures created directly in the DB are owned by the first test operator.
+    # Real HTTP requests and background jobs always supply their own actor.
+    owners = []
+    @event.listens_for(factory, "before_flush")
+    def assign_fixture_owner(session, *_):
+        if not owners or current_actor().workspace_id is not None:
+            return
+        for row in session.new:
+            if isinstance(row, WorkspaceRecord) and row.workspace_id is None:
+                row.workspace_id = owners[0]
+    factory.fixture_owners = owners
+    return factory
 
 
 @pytest.fixture()
@@ -145,7 +170,9 @@ def create_test_user(db_session_factory, username: str, role: str = "operator") 
     from app.services import auth as auth_service
 
     with db_session_factory() as session:
-        auth_service.create_user(session, username, TEST_PASSWORD, role)
+        user = auth_service.create_user(session, username, TEST_PASSWORD, role)
+        if role == "operator":
+            db_session_factory.fixture_owners.append(user.id)
         session.commit()
 
 

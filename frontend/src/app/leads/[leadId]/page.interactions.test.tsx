@@ -28,6 +28,7 @@ vi.mock("next/navigation", () => ({ useParams: useParamsMock }));
 const server = vi.hoisted(() => {
   type Held = { resolve: (v: unknown) => void; reject: (e: unknown) => void; run: () => Promise<unknown> };
   const state = {
+    approved: false,
     leads: {} as Record<string, Record<string, unknown>>,
     drafts: {} as Record<string, Record<string, unknown> | null>,
     outputs: {} as Record<string, Record<string, unknown>[]>,
@@ -91,8 +92,8 @@ vi.mock("@/lib/api", async () => {
     ),
     getReviewState: vi.fn((leadId: string) =>
       Promise.resolve({
-        lead_id: leadId, status: "approved", draft_id: null, draft_content_hash: null,
-        draft_origin: null, draft_parent_output_id: null, approval_applicable: true,
+        lead_id: leadId, status: server.state.approved ? "approved" : "pending", draft_id: leadId + "-draft", draft_content_hash: "hash-" + leadId + "-draft",
+        draft_origin: null, draft_parent_output_id: null, approval_applicable: server.state.approved,
         delivery_blockers: [], email_blockers: [], blocker_explanations: {}, latest_review: null,
         source: { batch_source: "pdl_import", provider: null, source_snapshot_id: null,
           reported_acquisition_date: null, retrieved_at: null, license: null, freshness_note: "fixture" },
@@ -126,7 +127,12 @@ vi.mock("@/lib/api", async () => {
       ),
     ),
     rejectOutreach: vi.fn(() => Promise.resolve({})),
-    pushLead: vi.fn((id: string) => call("pushLead", id, () => Promise.resolve({ id: "push" }))),
+    getPushPreview: vi.fn((id: string) => Promise.resolve({
+      mode: "real", approved_output_id: id + "-draft", approved_content_hash: "hash-" + id + "-draft",
+      preview_hash: "preview-1", text: "Exact Slack message", requires_confirmation: true,
+      workspace: "Sandbox team", channel: "#test", review_url: "https://example.test/leads/" + id,
+    })),
+    pushLead: vi.fn((id: string) => call("pushLead", id, () => Promise.resolve({ id: "push", status: "success" }))),
     generateSummary: vi.fn((id: string) =>
       call("generateSummary", id, () => {
         const list = state.outputs[id] ?? [];
@@ -460,22 +466,25 @@ describe("post-action history refresh", () => {
 });
 
 describe("current restrictions before push", () => {
+  beforeEach(() => { server.state.approved = true; });
   it("push is disabled while the lead is currently excluded", async () => {
     server.state.readiness["lead-a"] = readiness(true, ["lead status 'do_not_contact' blocks outreach delivery"]);
     render(<LeadDetailPage />);
     await screen.findByText(/Excluded from routing/);
-    expect(screen.getByRole("button", { name: /push to slack/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /preview slack handoff/i })).toBeDisabled();
   });
 
   it("re-checks current eligibility at click time and does not send if it changed", async () => {
     const api = await import("@/lib/api");
     render(<LeadDetailPage />);
-    const pushButton = await screen.findByRole("button", { name: /push to slack/i });
+    const pushButton = await screen.findByRole("button", { name: /preview slack handoff/i });
     await waitFor(() => expect(pushButton).toBeEnabled());
 
+    await act(async () => fireEvent.click(pushButton));
+    fireEvent.click(await screen.findByRole("checkbox", { name: /below Hot priority/ }));
     // Became excluded after the page loaded (e.g. batch marked partial).
     server.state.readiness["lead-a"] = readiness(true, ["batch batch-1 is only partially imported (status='partial')"]);
-    await act(async () => fireEvent.click(pushButton));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send to Slack" })));
 
     expect(api.pushLead).not.toHaveBeenCalled();
     expect(await screen.findByText(/Not pushed: excluded from routing/)).toBeInTheDocument();
@@ -484,9 +493,18 @@ describe("current restrictions before push", () => {
   it("pushes when currently eligible", async () => {
     const api = await import("@/lib/api");
     render(<LeadDetailPage />);
-    const pushButton = await screen.findByRole("button", { name: /push to slack/i });
+    const pushButton = await screen.findByRole("button", { name: /preview slack handoff/i });
     await waitFor(() => expect(pushButton).toBeEnabled());
     await act(async () => fireEvent.click(pushButton));
-    await waitFor(() => expect(api.pushLead).toHaveBeenCalledWith("lead-a", true));
+    expect(await screen.findByText("Exact Slack message")).toBeVisible();
+    expect(screen.getByText("Sandbox team")).toBeVisible();
+    expect(screen.getByText("#test")).toBeVisible();
+    const send = screen.getByRole("button", { name: "Send to Slack" });
+    expect(send).toBeDisabled();
+    expect(api.pushLead).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("checkbox", { name: /below Hot priority/ }));
+    await act(async () => fireEvent.click(send));
+    await waitFor(() => expect(api.pushLead).toHaveBeenCalledWith("lead-a", true, "preview-1"));
+    expect(await screen.findByText(/Delivered to Slack/)).toBeVisible();
   });
 });

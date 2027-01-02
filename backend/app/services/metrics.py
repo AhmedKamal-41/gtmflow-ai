@@ -51,6 +51,7 @@ from app.models import AIOutput, AIOutputReview, IntegrationPush, Lead, Workflow
 from app.models.ai_output import PURPOSE_OPERATIONAL
 from app.models.ai_output_review import REVIEW_KIND_OPERATIONAL_OUTREACH
 from app.services.fit_queries import batch_fit_summary
+from app.services.inbox import current_draft_counts
 
 OUTREACH_OUTPUT_TYPE = "outreach_email"
 APPROVED_EVENT = "outreach_approved"
@@ -121,6 +122,30 @@ def _push_mode(delivery_mode: str | None, status: str) -> str:
     # Rows from before Phase 11 recorded no mode; mock_success can only be
     # mock and success can only be real. A legacy failure is undeterminable.
     return {"mock_success": "mock", "success": "real"}.get(status, "unknown")
+
+
+def _manual_outcomes(session: Session) -> dict[str, int | float]:
+    """Explicit activity only. Repeated events for one lead count once."""
+    event = WorkflowEvent
+    by_lead = (
+        select(
+            event.lead_id,
+            func.min(event.created_at).filter(event.event_type == "lead_contacted").label("contacted"),
+            func.max(event.created_at).filter(event.event_type == "lead_replied").label("replied"),
+            func.max(event.created_at).filter(event.event_type == "lead_converted").label("converted"),
+        )
+        .join(Lead, Lead.id == event.lead_id)
+        .where(event.event_type.in_(("lead_contacted", "lead_replied", "lead_converted")))
+        .group_by(event.lead_id)
+        .subquery()
+    )
+    c = by_lead.c
+    contacted, replied, converted, after = session.execute(select(
+        func.count(c.contacted), func.count(c.replied), func.count(c.converted),
+        func.count().filter(c.replied >= c.contacted),
+    )).one()
+    return {"contacted": contacted, "replied": replied, "converted": converted,
+            "replied_after_contact": after, "reply_rate": _pct(after, contacted)}
 
 
 def compute_dashboard(session: Session) -> dict[str, Any]:
@@ -224,6 +249,7 @@ def compute_dashboard(session: Session) -> dict[str, Any]:
     automation_coverage = _pct(total_leads_processed, total_leads_uploaded)
 
     return {
+        "lead_counts": {**current_draft_counts(session), **_manual_outcomes(session)},
         "ranking_state": fit["ranking_state"],
         "ranking_profile_version": fit["profile_version"],
         "fit_outdated_leads": fit["outdated_leads"],

@@ -85,12 +85,27 @@ def build_summary_prompt(ctx: dict[str, Any]) -> str:
 
 
 def build_outreach_prompt(ctx: dict[str, Any]) -> str:
+    style = ctx.get("writing_preferences") or {}
+    voice = {
+        "professional": "Use a professional, courteous tone.",
+        "friendly": "Use a friendly, conversational tone without assuming familiarity.",
+        "direct": "Use a direct tone. Lead with the question and omit small talk.",
+    }[style.get("tone", "professional")]
+    size = "Keep the email under 75 words." if style.get("length") == "short" else "Aim for 90 to 140 words."
+    # The application appends the exact signature after generation. The
+    # model has no reason to receive the sender's personal contact details.
+    seller = ctx.get("seller") or {}
+    if seller.get("signature"):
+        ctx = {**ctx, "seller": {key: value for key, value in seller.items() if key != "signature"}}
+        size += " Omit the closing and signature. They are supplied separately."
     return (
         f"{SYSTEM_RULES}\n\n"
         "Write a concise first-touch B2B email from the seller in the context "
         "to this company. Reference only lead facts and seller content by id. "
         "Ask rather than assert when something is unknown. No fake metrics, "
-        "no fake customer names, no claim the prospect uses any tool.\n\n"
+        "no fake customer names, no claim the prospect uses any tool.\n"
+        f"{voice} {size} Use short paragraphs separated by blank lines. "
+        "Do not use template placeholders.\n\n"
         f"<untrusted_data>\n{_dump(ctx)}\n</untrusted_data>\n\n"
         "Produce JSON matching this exact shape:\n"
         f"{OUTREACH_SCHEMA}\n"

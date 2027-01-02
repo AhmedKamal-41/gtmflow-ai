@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import tempfile
+from dataclasses import asdict
 from pathlib import Path
 from uuid import UUID
 
@@ -18,13 +20,18 @@ from app.models.lead_batch import (
     INCOMPLETE_BATCH_STATUSES,
 )
 from app.pdl.config import CSV_MAX_BYTES, CSV_MAX_ROWS
-from app.schemas.batch_upload import BatchUploadError, BatchUploadResponse
+from app.schemas.batch_upload import BatchPreviewResponse, BatchUploadError, BatchUploadResponse
 from app.schemas.lead_batch import LeadBatchRead
 from app.schemas.pagination import Page
 from app.services.csv_ingestion import (
     CSVValidationError,
+    CleanedLead,
+    parse_mapping,
     StreamParseStats,
     iter_cleaned_leads,
+)
+from app.services.csv_import import (
+    DuplicatePolicy, ImportConflict, Progress, committed_progress, lock_import, row_key, write_chunk,
 )
 from app.services.pagination import pagination_params, paginate
 
@@ -34,21 +41,10 @@ _READ_CHUNK_SIZE = 1024 * 1024  # 1 MiB
 _WRITE_CHUNK_ROWS = 500  # leads inserted + committed per DB transaction
 
 
-async def _stream_upload_to_tempfile(file: UploadFile, max_bytes: int) -> tuple[Path, str]:
-    """Stream the upload straight to a temp file on disk, enforcing
-    max_bytes while WRITING -- never buffers the whole file in Python
-    memory, and never trusts a client-supplied Content-Length header (Part
-    E.2/E.3 of the Phase 3 closeout: the previous version read in 1 MiB
-    chunks but still joined them into one in-memory `bytes` object before
-    parsing anything -- bounded by size, but not actually streaming parse +
-    bounded database writes, which is what was asked for).
-
-    Also hashes the bytes (sha256) as they're written, streaming -- this is
-    the retry-identity used by Part A.4's resume mechanism (see
-    `upload_batch`): the same file bytes hash the same way regardless of
-    how the previous attempt failed, without needing to re-read the file.
-    Returns (tmp_path, hex_digest).
-    """
+def _stream_upload_to_tempfile(file: UploadFile, max_bytes: int) -> tuple[Path, str]:
+    """Keep upload memory bounded and hash the file during the same pass."""
+    if not file.filename or not file.filename.lower().endswith(".csv"):
+        raise HTTPException(status_code=400, detail="File must have a .csv extension.")
     fd, tmp_name = tempfile.mkstemp(suffix=".csv")
     tmp_path = Path(tmp_name)
     total = 0
@@ -56,7 +52,7 @@ async def _stream_upload_to_tempfile(file: UploadFile, max_bytes: int) -> tuple[
     try:
         with os.fdopen(fd, "wb") as f:
             while True:
-                chunk = await file.read(_READ_CHUNK_SIZE)
+                chunk = file.file.read(_READ_CHUNK_SIZE)
                 if not chunk:
                     break
                 total += len(chunk)
@@ -65,8 +61,7 @@ async def _stream_upload_to_tempfile(file: UploadFile, max_bytes: int) -> tuple[
                         status_code=413,
                         detail=(
                             f"CSV file exceeds the {max_bytes // (1024 * 1024)} MiB "
-                            "upload limit. For bulk company data, use the PDL "
-                            "curation CLI (backend/app/pdl/cli.py), not this endpoint."
+                            "upload limit. Split it into smaller files."
                         ),
                     )
                 hasher.update(chunk)
@@ -99,235 +94,174 @@ def _lead_kwargs(batch_id: UUID, cleaned) -> dict[str, object]:
     return kwargs
 
 
-def _committed_lead_count(session: Session, batch_id: UUID) -> int:
-    return session.scalar(
-        select(func.count()).select_from(Lead).where(Lead.batch_id == batch_id)
-    ) or 0
+def _errors(stats: StreamParseStats) -> list[BatchUploadError]:
+    return [BatchUploadError(**asdict(error)) for error in stats.error_examples]
 
 
-@router.post(
-    "/upload",
-    response_model=BatchUploadResponse,
-    status_code=status.HTTP_201_CREATED,
-)
-async def upload_batch(
+@router.post("/preview", response_model=BatchPreviewResponse)
+def preview_batch(
     file: UploadFile = File(...),
-    batch_name: str | None = Form(None),
-    resume_batch_id: UUID | None = Form(
-        None,
-        description=(
-            "Explicit retry identifier (Phase 4 closeout, item 4): pass the "
-            "batch_id from a prior 422 'partial' response to resume THAT "
-            "specific upload attempt. Omitting this always creates a brand "
-            "new batch, even if the file's bytes happen to be identical to "
-            "an existing partial batch -- content matching alone is never "
-            "enough to infer 'this is a retry,' since a second, deliberately "
-            "separate upload of the same file is a legitimate, distinct "
-            "operation. Content hash still must match the batch being "
-            "resumed; a changed file presented as the same retry is rejected."
-        ),
-    ),
+    mapping: str | None = Form(None),
+    session: Session = Depends(get_session),
+) -> BatchPreviewResponse:
+    """Preview the same validation and duplicate rules without storing any leads."""
+    path, _ = _stream_upload_to_tempfile(file, CSV_MAX_BYTES)
+    try:
+        stats = StreamParseStats()
+        seen: set[str] = set()
+        with path.open("r", encoding="utf-8-sig", newline="") as f:
+            for row in iter_cleaned_leads(
+                f, max_rows=CSV_MAX_ROWS, max_error_examples=CSV_MAX_ROWS,
+                stats=stats, mapping=parse_mapping(mapping), preview=True,
+            ):
+                seen.add(row_key(row))
+        if stats.total_rows == 0:
+            raise HTTPException(status_code=422, detail="CSV has no data rows. Add at least one lead.")
+        valid = stats.total_rows - stats.total_error_count
+        keys = list(seen)
+        duplicates = valid - len(keys)
+        for start in range(0, len(keys), _WRITE_CHUNK_ROWS):
+            subset = keys[start:start + _WRITE_CHUNK_ROWS]
+            duplicates += session.scalar(
+                select(func.count(func.distinct(Lead.contact_key))).where(Lead.contact_key.in_(subset))
+            ) or 0
+        return BatchPreviewResponse(
+            headers=stats.headers, mapping=stats.mapping, sample_rows=stats.sample_rows,
+            total_rows=stats.total_rows, valid_rows=valid, invalid_rows=stats.total_error_count,
+            duplicate_rows=duplicates, errors=_errors(stats),
+        )
+    except CSVValidationError as exc:
+        raise HTTPException(status_code=400, detail=exc.message) from exc
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def _upload_identity(digest: str, mapping: dict[str, str], policy: DuplicatePolicy | None) -> str:
+    if not mapping and policy is None:
+        return digest  # Original uploads used the SHA-256 of the raw file.
+    options = json.dumps([digest, mapping, policy], sort_keys=True).encode()
+    return hashlib.sha256(options).hexdigest()
+
+
+@router.post("/upload", response_model=BatchUploadResponse, status_code=status.HTTP_201_CREATED)
+def upload_batch(
+    file: UploadFile = File(...),
+    batch_name: str | None = Form(None, max_length=255),
+    mapping: str | None = Form(None),
+    duplicate_policy: DuplicatePolicy | None = Form(None),
+    resume_batch_id: UUID | None = Form(None),
     session: Session = Depends(get_session),
 ) -> BatchUploadResponse:
-    if not file.filename or not file.filename.lower().endswith(".csv"):
-        raise HTTPException(status_code=400, detail="File must have a .csv extension.")
-
-    tmp_path, content_hash = await _stream_upload_to_tempfile(file, CSV_MAX_BYTES)
+    """Resume only the specified incomplete import with the original file and options."""
+    if batch_name is not None and "\x00" in batch_name:
+        raise HTTPException(status_code=400, detail="Remove the invalid null character from the batch name.")
+    path, digest = _stream_upload_to_tempfile(file, CSV_MAX_BYTES)
     try:
-        # Validate the header BEFORE creating/resuming any batch/lead row --
-        # matches the previous behavior where a bad header meant no DB
-        # writes at all. Read+validate, then rewind for the real
-        # (streaming) pass.
-        try:
-            with tmp_path.open("r", encoding="utf-8-sig", newline="") as probe:
-                # Draining one row from the generator forces header
-                # validation (it happens before the first yield); a
-                # StopIteration here just means "zero data rows," not an
-                # error -- the generator already raised for an actually
-                # invalid/missing header.
-                next(iter_cleaned_leads(probe, max_rows=CSV_MAX_ROWS), None)
-        except CSVValidationError as e:
-            raise HTTPException(status_code=400, detail=e.message) from e
-        except UnicodeDecodeError:
-            raise HTTPException(status_code=400, detail="CSV file must be UTF-8 encoded.")
-
-        # Phase 4 closeout (item 4): resuming is opt-in via an EXPLICIT
-        # `resume_batch_id`, never inferred from content hash alone. Hash
-        # matching by itself can't distinguish "this is a retry of that
-        # specific failed attempt" from "this happens to be the same file,
-        # uploaded again as a deliberately separate operation" -- both are
-        # legitimate and must be distinguishable by the caller, not guessed
-        # by the server. `upload_content_hash` is still stored on every
-        # batch and still checked here, but only to REJECT a resume_batch_id
-        # whose content no longer matches (a changed file presented as the
-        # same retry), never to auto-discover a resume target.
+        columns = parse_mapping(mapping)
+        identity = _upload_identity(digest, columns, duplicate_policy)
         if resume_batch_id is not None:
             batch = session.get(LeadBatch, resume_batch_id)
             if batch is None:
-                raise HTTPException(
-                    status_code=404,
-                    detail=f"resume_batch_id {resume_batch_id} does not exist.",
-                )
-            # "uploading" is resumable too: it's what a batch is left in when
-            # the process died after committing some chunks but before the
-            # handler could record "partial" (see INCOMPLETE_BATCH_STATUSES).
+                raise HTTPException(status_code=404, detail="This upload could not be found.")
             if batch.status not in INCOMPLETE_BATCH_STATUSES:
                 raise HTTPException(
                     status_code=409,
-                    detail=(
-                        f"Batch {resume_batch_id} has status '{batch.status}', not "
-                        "'partial'/'uploading' -- there is nothing to resume. Omit "
-                        "resume_batch_id to upload this file as a new batch."
-                    ),
+                    detail=f"Batch status is '{batch.status}', not 'partial' or 'uploading'. Nothing to resume.",
                 )
-            if batch.upload_content_hash != content_hash:
+            if batch.upload_content_hash == digest and identity != digest:
+                # Older uploads had no mapping or duplicate preference. A new
+                # client may round-trip the automatic suggestions on retry.
+                auto = StreamParseStats()
+                with path.open("r", encoding="utf-8-sig", newline="") as probe:
+                    next(iter_cleaned_leads(probe, max_rows=CSV_MAX_ROWS, stats=auto), None)
+                if all(auto.mapping.get(key) == value for key, value in columns.items()):
+                    columns = {}
+                    duplicate_policy = None
+                    identity = digest
+            if batch.upload_content_hash != identity:
                 raise HTTPException(
                     status_code=409,
-                    detail=(
-                        f"This file's content does not match batch "
-                        f"{resume_batch_id}'s original upload -- refusing to "
-                        "resume a different file under the same retry. Omit "
-                        "resume_batch_id to upload this as a new, separate batch."
-                    ),
+                    detail="This upload does not match the original file and settings. "
+                           "Use the same file, column mapping and duplicate handling.",
                 )
-            batch_id = batch.id
-            # The rows actually committed to this batch, not the stored
-            # `processed_leads` counter: after a crash between a chunk commit
-            # and the final bookkeeping commit, the counter lags the table.
-            # Rows are inserted in file order, so skipping this many valid
-            # rows of the (hash-verified identical) file resumes exactly
-            # where the committed data ends.
-            already_committed = _committed_lead_count(session, batch_id)
-            resumed = True
+
+        # Force header validation and find a usable row before creating a batch.
+        probe_stats = StreamParseStats()
+        with path.open("r", encoding="utf-8-sig", newline="") as probe:
+            first = next(iter_cleaned_leads(probe, max_rows=CSV_MAX_ROWS,
+                                            mapping=columns, stats=probe_stats), None)
+        if first is None:
+            reason = (probe_stats.error_examples[0].message if probe_stats.error_examples
+                      else "Add at least one data row.")
+            raise HTTPException(status_code=422, detail=f"No valid leads found. {reason}")
+
+        if resume_batch_id is not None:
+            batch_id = resume_batch_id
+            progress = committed_progress(session, batch_id)
         else:
-            batch = LeadBatch(
-                name=batch_name,
-                source="csv",
-                status=BATCH_STATUS_UPLOADING,
-                upload_content_hash=content_hash,
-            )
+            batch = LeadBatch(name=batch_name, source="csv", status=BATCH_STATUS_UPLOADING,
+                              upload_content_hash=identity)
             session.add(batch)
-            # Committed on its own, before any lead chunk, so the batch is
-            # durably marked incomplete from the start -- if the process
-            # dies mid-stream it stays "uploading" (excluded from routing,
-            # resumable), never a finished-looking "uploaded".
             session.commit()
             batch_id = batch.id
-            already_committed = 0
-            resumed = False
+            progress = Progress()
 
+        previous = progress.valid_rows
         stats = StreamParseStats()
-        inserted = 0
-        skipped_for_resume = 0
-        chunk: list = []
-        mid_stream_error: str | None = None
-
-        def _flush_chunk() -> None:
-            nonlocal chunk, inserted
-            if not chunk:
-                return
-            for cleaned in chunk:
-                session.add(Lead(**_lead_kwargs(batch_id, cleaned)))
-            session.commit()
-            inserted += len(chunk)
-            chunk = []
-
+        chunk: list[CleanedLead] = []
+        interruption: str | None = None
         try:
-            with tmp_path.open("r", encoding="utf-8-sig", newline="") as f:
-                for cleaned in iter_cleaned_leads(
-                    f, max_rows=CSV_MAX_ROWS, stats=stats
-                ):
-                    # On resume, the first `already_committed` valid rows
-                    # were already inserted+committed by the earlier
-                    # attempt -- re-parsed here (for accurate total_rows /
-                    # error counts against the full file) but never
-                    # re-inserted.
-                    if skipped_for_resume < already_committed:
-                        skipped_for_resume += 1
-                        continue
-                    chunk.append(cleaned)
-                    if len(chunk) >= _WRITE_CHUNK_ROWS:
-                        _flush_chunk()
-            _flush_chunk()
-        except CSVValidationError as e:
-            # Exceeded max_rows mid-stream. Flush whatever was already
-            # buffered in the current (not-yet-full) chunk before recording
-            # the error -- otherwise up to _WRITE_CHUNK_ROWS-1 correctly
-            # parsed leads would be silently discarded (parsed, buffered,
-            # never committed, never counted). Every row `iter_cleaned_leads`
-            # actually yielded before raising is preserved; only the row
-            # that pushed the count over the limit, and everything after it
-            # (which was never read), is excluded. The batch is marked
-            # "partial" and excluded from push (see app/api/push.py's guard).
-            _flush_chunk()
-            mid_stream_error = e.message
-        except Exception as e:
-            # Phase 4 closeout Part A.4: any OTHER failure (DB error,
-            # timeout, etc.) mid-stream must also honestly leave the batch
-            # "partial" with an accurate committed count -- not just the
-            # max-rows case. The failure may have happened inside
-            # `_flush_chunk`'s `session.commit()` itself, so the session
-            # can be left needing a rollback before it's touched again; the
-            # in-flight chunk is deliberately NOT re-flushed (it may be
-            # exactly what caused the failure).
+            with path.open("r", encoding="utf-8-sig", newline="") as f:
+                rows = iter_cleaned_leads(f, max_rows=CSV_MAX_ROWS, stats=stats, mapping=columns)
+                try:
+                    for index, row in enumerate(rows):
+                        if index < previous:
+                            continue
+                        chunk.append(row)
+                        if len(chunk) >= _WRITE_CHUNK_ROWS:
+                            progress = write_chunk(
+                                session, batch_id, chunk, duplicate_policy, progress, _lead_kwargs,
+                            )
+                            chunk.clear()
+                except CSVValidationError as exc:
+                    # Commit the valid prefix already read before the row limit.
+                    interruption = exc.message
+                if chunk:
+                    progress = write_chunk(session, batch_id, chunk, duplicate_policy, progress, _lead_kwargs)
+        except ImportConflict:
+            raise
+        except Exception:
             session.rollback()
-            mid_stream_error = f"Unexpected error while processing the file: {e}"
+            progress = committed_progress(session, batch_id)
+            interruption = "The import was interrupted while saving leads."
 
-        batch = session.get(LeadBatch, batch_id)
-        batch.total_leads = stats.total_rows
-        batch.processed_leads = _committed_lead_count(session, batch_id)
-        if mid_stream_error is not None:
-            batch.status = BATCH_STATUS_PARTIAL
-        elif batch.processed_leads == 0:
-            batch.status = "failed"
-        else:
-            batch.status = "uploaded"
-
-        session.add(
-            WorkflowEvent(
-                batch_id=batch_id,
-                event_type="batch_uploaded" if mid_stream_error is None else "batch_upload_partial",
-                event_data={
-                    "total_rows": stats.total_rows,
-                    "valid_rows": batch.processed_leads,
-                    "invalid_rows": stats.total_error_count,
-                    "mid_stream_error": mid_stream_error,
-                    "resumed": resumed,
-                    "resumed_from_processed_leads": already_committed if resumed else None,
-                },
-            )
-        )
+        batch = lock_import(session, batch_id, progress)
+        batch.total_leads = stats.total_rows if duplicate_policy is None else progress.inserted_rows
+        batch.processed_leads = progress.inserted_rows
+        batch.status = BATCH_STATUS_PARTIAL if interruption else "uploaded"
+        summary = dict(total_rows=stats.total_rows, valid_rows=progress.valid_rows,
+                       invalid_rows=stats.total_error_count, **asdict(progress))
+        session.add(WorkflowEvent(
+            batch_id=batch_id, event_type="batch_upload_partial" if interruption else "batch_uploaded",
+            event_data={**summary, "mid_stream_error": interruption, "resumed": resume_batch_id is not None,
+                        "resumed_from_processed_leads": previous if resume_batch_id is not None else None},
+        ))
         session.commit()
-
-        if mid_stream_error is not None:
+        if interruption:
             raise HTTPException(
                 status_code=422,
-                detail=(
-                    f"{mid_stream_error} {batch.processed_leads} rows were already "
-                    f"committed to batch {batch_id} before this limit was hit; the "
-                    "batch is marked 'partial' and will not be included in Slack "
-                    f"routing. To retry without duplicating rows, resubmit the "
-                    f"identical file with resume_batch_id={batch_id}. Omitting "
-                    "resume_batch_id (even with the same file) creates a separate "
-                    "new batch instead."
-                ),
+                detail=(f"{interruption} {progress.inserted_rows} rows were already committed to batch "
+                        f"{batch_id} before the interruption. This partial import cannot be routed. "
+                        f"To resume, use the same file and settings with resume_batch_id={batch_id}."),
             )
-
-        return BatchUploadResponse(
-            batch_id=batch_id,
-            batch_name=batch.name,
-            total_rows=stats.total_rows,
-            valid_rows=batch.processed_leads,
-            invalid_rows=stats.total_error_count,
-            errors=[
-                BatchUploadError(
-                    row_number=err.row_number, field=err.field, message=err.message
-                )
-                for err in stats.error_examples
-            ],
-        )
+        return BatchUploadResponse(batch_id=batch_id, batch_name=batch.name, errors=_errors(stats), **summary)
+    except CSVValidationError as exc:
+        raise HTTPException(status_code=400, detail=exc.message) from exc
+    except ImportConflict as exc:
+        session.rollback()
+        raise HTTPException(status_code=409, detail="This import advanced elsewhere. Refresh before retrying.") from exc
     finally:
-        tmp_path.unlink(missing_ok=True)
+        path.unlink(missing_ok=True)
 
 
 def _scored_counts_by_batch(session: Session, batch_ids: list[UUID]) -> dict[UUID, int]:

@@ -23,6 +23,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import Uuid
 
 from app.core.database import Base
+from app.core.workspace import WorkspaceRecord
 
 JOB_QUEUED = "queued"
 JOB_RUNNING = "running"
@@ -43,7 +44,7 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-class BackgroundJob(Base):
+class BackgroundJob(WorkspaceRecord, Base):
     __tablename__ = "background_jobs"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -83,7 +84,7 @@ class BackgroundJob(Base):
     items: Mapped[list["BackgroundJobItem"]] = relationship("BackgroundJobItem", back_populates="job")
 
 
-class BackgroundJobItem(Base):
+class BackgroundJobItem(WorkspaceRecord, Base):
     __tablename__ = "background_job_items"
     __table_args__ = (UniqueConstraint("job_id", "lead_id", name="uq_background_job_items_job_lead"),)
 

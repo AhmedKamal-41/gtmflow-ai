@@ -20,15 +20,12 @@ export function BatchSummaryCard({ batch }: { batch: LeadBatch }) {
           value={
             <span className="tabular">
               {batch.processed_leads}
-              <span className="ml-1 text-sm font-normal text-slate-400">
+              <span className="ml-1 text-sm font-normal text-slate-600">
                 ({pct}%)
               </span>
             </span>
           }
         />
-      </div>
-      <div className="mt-4 border-t border-slate-100 pt-3 text-xs text-slate-400">
-        Created {new Date(batch.created_at).toLocaleString()}
       </div>
     </Card>
   );

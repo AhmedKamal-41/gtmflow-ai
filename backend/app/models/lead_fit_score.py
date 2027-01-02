@@ -9,12 +9,13 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import Uuid
 
 from app.core.database import Base
+from app.core.workspace import WorkspaceRecord
 
 if TYPE_CHECKING:
     from app.models.lead import Lead
 
 
-class LeadFitScore(Base):
+class LeadFitScore(WorkspaceRecord, Base):
     """Versioned, append-only lead rankings (app/scoring/fit.py) --
     deliberately NOT unique on `lead_id`. Every ranking run inserts a NEW
     row rather than overwriting the previous one, so:

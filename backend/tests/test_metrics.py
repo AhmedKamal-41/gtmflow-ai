@@ -46,6 +46,11 @@ def _lead_by(leads: list[dict], company_name: str) -> dict:
 def test_metrics_empty_database_returns_zeros(client: TestClient) -> None:
     body = client.get("/api/metrics/dashboard").json()
     assert body == {
+        "lead_counts": {
+            "drafted": 0, "pending_review": 0, "approved": 0, "rejected": 0, "outdated": 0,
+            "simulated": 0, "sent": 0, "contacted": 0, "replied": 0, "converted": 0,
+            "replied_after_contact": 0, "reply_rate": 0.0,
+        },
         "total_leads_uploaded": 0,
         "total_leads_processed": 0,
         "hot_leads": 0,
@@ -256,3 +261,28 @@ def test_changing_target_preferences_marks_rankings_outdated_in_metrics(client: 
     client.post("/api/scoring/recalculate")
     body = client.get("/api/metrics/dashboard").json()
     assert (body["fit_outdated_leads"], body["total_leads_processed"], body["hot_leads"]) == (0, 3, 1)
+
+
+def test_manual_reply_rate_deduplicates_and_keeps_contact_cohort(client, db_session):
+    from uuid import UUID
+    from datetime import datetime, timedelta, timezone
+    from app.models import WorkflowEvent
+
+    _, leads = _scored_batch_setup(client)
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    actions = (
+        (0, "contacted"), (0, "replied"), (0, "replied"), (0, "converted"),
+        (1, "contacted"), (1, "contacted"), (2, "replied"),
+    )
+    for position, (index, action) in enumerate(actions):
+        db_session.add(WorkflowEvent(lead_id=UUID(leads[index]["id"]), event_type=f"lead_{action}",
+                                     created_at=start + timedelta(hours=position)))
+    db_session.commit()
+    stats = client.get("/api/metrics/dashboard").json()["lead_counts"]
+    assert stats["contacted"] == stats["replied"] == 2
+    assert stats["replied_after_contact"] == stats["converted"] == 1
+    assert stats["reply_rate"] == 50
+    assert client.post("/api/leads/" + leads[0]["id"] + "/archive").status_code == 200
+    after = client.get("/api/metrics/dashboard").json()["lead_counts"]
+    assert after["contacted"] == after["replied"] == 1
+    assert after["replied_after_contact"] == after["converted"] == after["reply_rate"] == 0

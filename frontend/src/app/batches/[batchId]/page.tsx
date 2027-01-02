@@ -1,19 +1,20 @@
 "use client";
 
+import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { useAuth } from "@/components/AuthProvider";
 import { BatchSummaryCard } from "@/components/BatchSummaryCard";
 import { JobsPanel } from "@/components/JobsPanel";
 import { Button } from "@/components/Button";
 import { Card } from "@/components/Card";
 import { ErrorMessage } from "@/components/ErrorMessage";
-import { Icon } from "@/components/Icon";
 import { LeadTable } from "@/components/LeadTable";
 import { LoadingState } from "@/components/LoadingState";
 import { PageHeader } from "@/components/PageHeader";
 import { RankingBadge } from "@/components/PriorityBadge";
-import { RankingBanner } from "@/components/RankingBanner";
+import { importDate } from "@/lib/leadNavigation";
 import {
   APIError,
   getBatch,
@@ -21,8 +22,6 @@ import {
   getBatchFitSummary,
   getBatchReadiness,
   getLeads,
-  pushHotLeads,
-  scoreBatchFit,
 } from "@/lib/api";
 import type {
   BatchFitSummary,
@@ -44,6 +43,7 @@ type PageExtras = {
 };
 
 export default function BatchDetailPage() {
+  const { session } = useAuth();
   const params = useParams<{ batchId: string }>();
   const batchId = params?.batchId ?? "";
   const [batch, setBatch] = useState<LeadBatch | null>(null);
@@ -59,10 +59,8 @@ export default function BatchDetailPage() {
   // Distinct-lead ranking counts for the whole batch (current ranking per lead).
   const [fitSummary, setFitSummary] = useState<BatchFitSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [actionResult, setActionResult] = useState<string | null>(null);
+  const [moreError, setMoreError] = useState<string | null>(null);
   const [showDetails, setShowDetails] = useState(false);
-  const [scoringFit, setScoringFit] = useState(false);
-  const [pushing, setPushing] = useState(false);
 
   // Bumped on every batchId change; responses for an older batch are dropped.
   const generationRef = useRef(0);
@@ -84,8 +82,10 @@ export default function BatchDetailPage() {
 
   const load = useCallback(async () => {
     if (!batchId) return;
-    const generation = generationRef.current;
+    const generation = ++generationRef.current;
     setError(null);
+    setMoreError(null);
+    setLoadingMoreLeads(false);
     try {
       const [b, leadPage, summary] = await Promise.all([
         getBatch(batchId),
@@ -104,13 +104,14 @@ export default function BatchDetailPage() {
     } catch (e) {
       if (generationRef.current !== generation) return;
       setError(
-        e instanceof APIError ? (e.detail ?? e.message) : "Failed to load batch",
+        e instanceof APIError ? (e.detail ?? e.message) : "Could not load this import.",
       );
     }
   }, [batchId, fetchPageExtras]);
 
   async function loadMoreLeads() {
-    if (!leads) return;
+    if (!leads || loadingMoreLeads) return;
+    setMoreError(null);
     const generation = generationRef.current;
     setLoadingMoreLeads(true);
     try {
@@ -124,7 +125,7 @@ export default function BatchDetailPage() {
       setReadiness((prev) => ({ ...prev, ...extras.readiness }));
     } catch (e) {
       if (generationRef.current !== generation) return;
-      setError(
+      setMoreError(
         e instanceof APIError ? (e.detail ?? e.message) : "Failed to load more leads",
       );
     } finally {
@@ -133,134 +134,55 @@ export default function BatchDetailPage() {
   }
 
   useEffect(() => {
-    generationRef.current += 1;
     setBatch(null);
     setLeads(null);
-    setScoringFit(false);
-    setPushing(false);
-    setLoadingMoreLeads(false);
-    setActionResult(null);
+    setShowDetails(false);
     void load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [batchId]);
+    return () => { generationRef.current += 1; };
+  }, [load]);
 
-  async function handleScoreBatchFit() {
-    const generation = generationRef.current;
-    setScoringFit(true);
-    setActionResult(null);
-    setError(null);
-    try {
-      const res = await scoreBatchFit(batchId);
-      if (generationRef.current !== generation) return;
-      setActionResult(
-        `Ranked against seller profile version ${res.profile_version}: ${res.newly_scored} of ${res.attempted} leads newly ranked` +
-          ` · ${res.skipped_unchanged} already current (skipped)` +
-          ` · ${res.failed} failed.`,
-      );
-      await load();
-    } catch (e) {
-      if (generationRef.current !== generation) return;
-      setError(
-        e instanceof APIError
-          ? (e.detail ?? e.message)
-          : "Failed to rank leads",
-      );
-    } finally {
-      if (generationRef.current === generation) setScoringFit(false);
-    }
-  }
-
-  async function handlePushHot() {
-    const generation = generationRef.current;
-    setPushing(true);
-    setActionResult(null);
-    setError(null);
-    try {
-      // Re-check the batch's current state right before acting -- the
-      // backend enforces this too, but never act on a stale page load.
-      const fresh = await getBatch(batchId);
-      if (generationRef.current !== generation) return;
-      if (INCOMPLETE_BATCH_STATUSES.has(fresh.status)) {
-        setBatch(fresh);
-        setError(
-          `This batch's import is incomplete (status '${fresh.status}') -- ` +
-            "nothing in it can be routed until the upload finishes.",
-        );
-        return;
-      }
-      const res = await pushHotLeads(batchId);
-      if (generationRef.current !== generation) return;
-      setActionResult(
-        `Pushed ${res.pushed} of ${res.hot_leads_found} Hot leads (${res.skipped} skipped, ${res.blocked} blocked, ${res.failed} failed).`,
-      );
-      await load();
-    } catch (e) {
-      if (generationRef.current !== generation) return;
-      setError(
-        e instanceof APIError
-          ? (e.detail ?? e.message)
-          : "Failed to push Hot leads",
-      );
-    } finally {
-      if (generationRef.current === generation) setPushing(false);
-    }
-  }
-
-  if (!batch || !leads) {
-    return error ? <ErrorMessage>{error}</ErrorMessage> : <LoadingState />;
+  if (!batch || batch.id !== batchId || !leads) {
+    return error ? (
+      <div className="space-y-3">
+        <ErrorMessage>{error}</ErrorMessage>
+        <Button variant="secondary" onClick={() => void load()}>Retry loading import</Button>
+      </div>
+    ) : <LoadingState text="Loading import…" />;
   }
 
   const batchIncomplete = INCOMPLETE_BATCH_STATUSES.has(batch.status);
+  const rankingReady = fitSummary?.ranking_state === "ready";
+  const readOnly = session?.role === "viewer";
 
   return (
-    <div className="space-y-6">
+    <div className="min-w-0 space-y-5">
       <PageHeader
-        eyebrow="Import"
+        eyebrow={batch.created_at ? "Import · " + importDate(batch.created_at) : "Import"}
         title={batch.name ?? "Unnamed import"}
         back={{ href: "/imports", label: "All imports" }}
-        actions={
-          <>
-            <Button
-              variant="secondary"
-              icon="refresh"
-              loading={scoringFit}
-              onClick={handleScoreBatchFit}
-            >
-              Rank leads
-            </Button>
-            <Button
-              variant="primary"
-              icon="send"
-              loading={pushing}
-              disabled={batchIncomplete}
-              onClick={handlePushHot}
-            >
-              Send approved Hot leads
-            </Button>
-          </>
-        }
+        description={session?.role === "guest"
+          ? "Open a lead to review its draft and preview a simulated Slack handoff."
+          : "Open a lead to review its draft. Preview and confirm each Slack handoff on that lead’s page."}
       />
-
       <BatchSummaryCard batch={batch} />
 
-      <JobsPanel batchId={batch.id} batchIncomplete={batchIncomplete} />
-
       {batchIncomplete && (
-        <div className="rounded-lg border border-red-200 bg-red-50 p-3.5 text-sm text-red-800">
-          This batch&apos;s import is incomplete (status &apos;{batch.status}&apos;).
-          Every lead in it is excluded from routing until the upload is
-          resumed and finishes -- ranking does not change that.
+        <div role="alert" className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
+          This import is incomplete. <Link className="font-medium underline" href="/imports">Resume the import</Link> before ranking or preparing drafts.
         </div>
       )}
+      {!rankingReady && !batchIncomplete && !readOnly && (
+        <p className="rounded-lg bg-amber-50 p-4 text-sm text-amber-900">
+          <Link className="font-medium underline" href="/seller-profile">Set up your target customers</Link> to rank leads in this import.
+        </p>
+      )}
+      <JobsPanel key={batch.id} batchId={batch.id} batchIncomplete={batchIncomplete}
+        rankingReady={rankingReady} onComplete={load} />
 
-      <RankingBanner refreshKey={leads.length} onRecalculated={() => void load()} />
-
-      {fitSummary && fitSummary.ranking_state === "ready" && (
-        <Card title={`Ranking against seller profile version ${fitSummary.profile_version}`} icon="target">
+      {fitSummary && rankingReady && (
+        <Card title="How well these leads fit" icon="target">
           {fitSummary.scored_leads === 0 ? (
-            <p className="text-sm text-slate-600">
-              No lead in this import is ranked against the active seller profile yet. Use Rank leads.
-            </p>
+            <p className="text-sm text-slate-600">No current rankings. {!readOnly && !batchIncomplete && "Choose Rank all leads to compare these companies with your target customers."}</p>
           ) : (
             <div className="flex flex-wrap items-center gap-4 text-sm">
               <span className="flex items-center gap-1.5"><RankingBadge priority="Hot" band="strong_match" /> {fitSummary.hot}</span>
@@ -269,32 +191,24 @@ export default function BatchDetailPage() {
               <span className="flex items-center gap-1.5">
                 <RankingBadge priority={null} band="insufficient_evidence" /> {fitSummary.insufficient_evidence}
               </span>
-              {fitSummary.average_fit_score !== null && (
-                <span className="text-slate-500">avg {fitSummary.average_fit_score} / 100</span>
-              )}
+              {fitSummary.average_fit_score !== null && <span className="text-slate-600">Average score {fitSummary.average_fit_score}/100</span>}
             </div>
           )}
-          <p className="mt-2 text-xs text-slate-500">
-            {fitSummary.scored_leads.toLocaleString()} of {fitSummary.total_leads.toLocaleString()} leads ranked
-            {fitSummary.outdated_leads > 0 && ` (${fitSummary.outdated_leads.toLocaleString()} only against earlier target customers)`}
-            ; each lead counted once, by its current ranking
-            {showDetails && fitSummary.score_rows > fitSummary.scored_leads &&
-              ` (${fitSummary.score_rows.toLocaleString()} stored rows incl. history)`}
-            . A ranking compares recorded company facts with your target customers; it is not approval to contact.
+          <p className="mt-2 text-sm text-slate-600">
+            {fitSummary.scored_leads.toLocaleString()} of {fitSummary.total_leads.toLocaleString()} leads ranked.
+            {fitSummary.outdated_leads > 0 && ` ${fitSummary.outdated_leads.toLocaleString()} ${fitSummary.outdated_leads === 1 ? "lead needs" : "leads need"} a fresh ranking after changes to target customers.`}
           </p>
+          {showDetails && <p className="mt-1 text-xs text-slate-600">Seller profile version {fitSummary.profile_version} · {fitSummary.score_rows.toLocaleString()} rankings including previous versions</p>}
         </Card>
       )}
 
-      {actionResult && (
-        <div className="flex items-start gap-2.5 rounded-lg border border-brand-200 bg-brand-50 p-3.5 text-sm text-brand-900">
-          <Icon name="check" className="h-4 w-4 flex-none translate-y-0.5 text-brand-600" />
-          <div>{actionResult}</div>
-        </div>
-      )}
-      {error && <ErrorMessage>{error}</ErrorMessage>}
+      {error && <div className="space-y-2">
+        <ErrorMessage>{error}</ErrorMessage>
+        <Button variant="secondary" onClick={() => void load()}>Retry loading import</Button>
+      </div>}
 
-      <div className="flex items-center justify-between">
-        <div className="text-sm text-slate-500">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div aria-live="polite" className="text-sm text-slate-600">
           Showing {leads.length.toLocaleString()} of {leadTotal.toLocaleString()} leads
         </div>
         <button
@@ -312,6 +226,7 @@ export default function BatchDetailPage() {
         readiness={readiness}
         showDetails={showDetails}
       />
+      {moreError && <ErrorMessage>{moreError}</ErrorMessage>}
       {hasMoreLeads && (
         <div className="flex justify-center">
           <button
@@ -320,7 +235,7 @@ export default function BatchDetailPage() {
             disabled={loadingMoreLeads}
             className="text-sm font-medium text-brand-600 hover:text-brand-700 disabled:opacity-50"
           >
-            {loadingMoreLeads ? "Loading…" : "Load more leads"}
+            {loadingMoreLeads ? "Loading…" : moreError ? "Retry loading more leads" : "Load more leads"}
           </button>
         </div>
       )}

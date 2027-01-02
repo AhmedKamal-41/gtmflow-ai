@@ -76,20 +76,21 @@ def test_approve_reject_approve_counts_one_approved_draft(client: TestClient) ->
 
 
 def test_blocked_status_survives_approve_outreach(client: TestClient) -> None:
-    csv = BLOCKED_HOT_CSV.format(status="do_not_contact")
+    csv = BLOCKED_HOT_CSV.format(status="new")
     files = {"file": ("leads.csv", csv.encode("utf-8"), "text/csv")}
     up = client.post(
         "/api/batches/upload", files=files, data={"batch_name": "phase3-a2-approve"}
     ).json()
     rank_batch(client, up['batch_id'])
     lead = client.get(f"/api/leads?batch_id={up['batch_id']}").json()["items"][0]
-    assert lead["status"] == "do_not_contact"
+    assert lead["status"] == "new"
 
     output = client.post(f"/api/leads/{lead['id']}/generate-outreach").json()
-    approve = client.post(
-        f"/api/leads/{lead['id']}/approve-outreach", json=review_json(client, lead['id'], output["id"])
-    )
-    assert approve.status_code == 200
+    target = review_json(client, lead['id'], output["id"])
+    assert client.patch(f"/api/leads/{lead['id']}", json={"status": "do_not_contact"}).status_code == 200
+    response = client.post(f"/api/leads/{lead['id']}/approve-outreach", json=target)
+    assert response.status_code == 409
+    assert "blocked" in response.json()["detail"]
 
     lead_after = client.get(f"/api/leads/{lead['id']}").json()
     assert lead_after["status"] == "do_not_contact", (
@@ -105,7 +106,7 @@ def test_blocked_status_survives_approve_outreach(client: TestClient) -> None:
 
 
 def test_blocked_status_survives_reject_outreach(client: TestClient) -> None:
-    csv = BLOCKED_HOT_CSV.format(status="disqualified")
+    csv = BLOCKED_HOT_CSV.format(status="new")
     files = {"file": ("leads.csv", csv.encode("utf-8"), "text/csv")}
     up = client.post(
         "/api/batches/upload", files=files, data={"batch_name": "phase3-a2-reject"}
@@ -114,9 +115,11 @@ def test_blocked_status_survives_reject_outreach(client: TestClient) -> None:
     lead = client.get(f"/api/leads?batch_id={up['batch_id']}").json()["items"][0]
 
     output = client.post(f"/api/leads/{lead['id']}/generate-outreach").json()
-    client.post(
-        f"/api/leads/{lead['id']}/reject-outreach", json=review_json(client, lead['id'], output["id"], reason="Not suitable (test rejection)")
-    )
+    target = review_json(client, lead['id'], output["id"], reason="Not suitable")
+    assert client.patch(f"/api/leads/{lead['id']}", json={"status": "disqualified"}).status_code == 200
+    response = client.post(f"/api/leads/{lead['id']}/reject-outreach", json=target)
+    assert response.status_code == 409
+    assert "blocked" in response.json()["detail"]
 
     lead_after = client.get(f"/api/leads/{lead['id']}").json()
     assert lead_after["status"] == "disqualified"

@@ -1,4 +1,4 @@
-"""Exercise migrations 0007, 0008, 0009 and 0015 on a restored SQLite fixture with existing data.
+"""Exercise migrations 0007, 0008, 0009, 0015, 0016 and 0017 on a restored SQLite fixture.
 
 Earlier migrations use PostgreSQL-only ALTER operations. This fixture starts
 from the current model metadata excluding seller_profiles (the 0006 shape);
@@ -11,7 +11,7 @@ from pathlib import Path
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from sqlalchemy import ForeignKeyConstraint, Index, MetaData, Table, create_engine, inspect, select
+from sqlalchemy import ForeignKeyConstraint, Index, MetaData, Table, UniqueConstraint, create_engine, inspect, select
 from sqlalchemy.orm import Session
 
 from app.core.database import Base
@@ -45,6 +45,7 @@ def load_migration(filename):
 
 
 PHASE5_TABLES = {
+    "contact_suppressions",
     "seller_profiles", "seller_profile_activations",
     # Phase 6 (0009)
     "split_manifests", "company_split_assignments", "annotation_candidates", "training_annotations",
@@ -60,6 +61,7 @@ PHASE5_OUTPUT_COLUMNS = {
 }
 RANKING_COLUMNS = {"seller_profile_id", "targeting_hash"}  # 0015
 NEW_COLUMNS = {"ai_outputs": PHASE5_OUTPUT_COLUMNS, "ai_output_reviews": {"content_hash"},
+               "leads": {"contact_key", "archived_at", "deleted_at", "ranking_changed_at"},
                "lead_fit_scores": RANKING_COLUMNS}
 
 
@@ -73,8 +75,8 @@ def test_additive_migrations_preserve_restored_fixture_and_match_model(tmp_path)
     for table in Base.metadata.sorted_tables:
         if table.name in PHASE5_TABLES:
             continue
-        if table.name in NEW_COLUMNS:
-            excluded = NEW_COLUMNS[table.name]
+        if table.name in NEW_COLUMNS or "workspace_id" in table.c:
+            excluded = NEW_COLUMNS.get(table.name, set()) | {"workspace_id"}
             foreign_keys = [
                 ForeignKeyConstraint(
                     [c.name for c in fk.columns],
@@ -88,10 +90,14 @@ def test_additive_migrations_preserve_restored_fixture_and_match_model(tmp_path)
                 column._copy() for column in table.columns
                 if column.name not in excluded
             ], *foreign_keys)
+            for key in table.constraints:
+                if (isinstance(key, UniqueConstraint) and not set(key.columns.keys()) & excluded
+                        and key.name not in {k.name for k in copied.constraints}):
+                    copied.append_constraint(UniqueConstraint(*key.columns.keys(), name=key.name))
             for index in table.indexes:
                 names = {c.name for c in index.columns}
                 if not names & excluded and index.name not in {i.name for i in copied.indexes}:
-                    Index(index.name, *[copied.c[c.name] for c in index.columns])
+                    Index(index.name, *[copied.c[c.name] for c in index.columns], unique=index.unique)
         else:
             table.to_metadata(pre_phase5)
     tables = list(pre_phase5.sorted_tables)
@@ -139,6 +145,10 @@ def test_additive_migrations_preserve_restored_fixture_and_match_model(tmp_path)
     assert review.down_revision == activation.revision
     ranking = load_migration("0015_profile_based_ranking.py")
     assert ranking.down_revision == "0014_signup_and_guest"
+    workspaces = load_migration("0016_private_workspaces.py")
+    assert workspaces.down_revision == ranking.revision
+    contacts = load_migration("0017_contact_preferences.py")
+    assert contacts.down_revision == workspaces.revision
     restored_engine = create_engine(f"sqlite:///{restored}")
     try:
         with restored_engine.begin() as connection:
@@ -148,6 +158,8 @@ def test_additive_migrations_preserve_restored_fixture_and_match_model(tmp_path)
                 activation.upgrade()
                 review.upgrade()
                 ranking.upgrade()
+                workspaces.upgrade()
+                contacts.upgrade()
             assert PHASE5_TABLES <= set(inspect(connection).get_table_names())
             assert compare_metadata(context, Base.metadata) == []
         # Existing rows survive; the new output columns read NULL for them.
@@ -157,6 +169,7 @@ def test_additive_migrations_preserve_restored_fixture_and_match_model(tmp_path)
         with Session(restored_engine) as session:
             assert list(session.scalars(select(SellerProfile))) == []
             legacy = session.scalars(select(AIOutput)).one()
+            assert legacy.workspace_id == workspaces.LEGACY
             assert legacy.prompt_version == "v1"
             assert legacy.content == {"subject": "legacy"}
             assert legacy.seller_profile_id is None
@@ -171,9 +184,12 @@ def test_additive_migrations_preserve_restored_fixture_and_match_model(tmp_path)
             assert old.targeting_hash is None and old.seller_profile_id is None
             lead = session.scalars(select(Lead)).one()
             assert lead.status == "do_not_contact"
+            assert len(lead.contact_key) == 64
             assert session.scalars(select(LeadBatch)).one().status == "partial"
         with restored_engine.begin() as connection:
             with Operations.context(MigrationContext.configure(connection)):
+                contacts.downgrade()
+                workspaces.downgrade()
                 ranking.downgrade()
                 review.downgrade()
                 activation.downgrade()

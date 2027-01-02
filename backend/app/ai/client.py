@@ -11,7 +11,9 @@ import httpx
 
 from app.ai.json_parser import AIOutputTruncated, parse_json_strict
 from app.ai.prompts import JSON_SYSTEM_MESSAGE, build_outreach_prompt, build_summary_prompt
+from app.core.actor import current_actor
 from app.core.config import settings
+from app.models.auth import ROLE_GUEST
 
 
 if TYPE_CHECKING:
@@ -172,6 +174,12 @@ def get_ai_client() -> AIClient:
     behaviour) or "qwen3-4b-lora-v1" (Phase 10). Any other value fails
     closed before a network call. With LORA_FALLBACK_TO_MOCK=true, an
     unreachable fine-tuned server selects the mock instead."""
+    # Resolve this per actor, including background jobs. Never probe remote
+    # inference or initialize a hosted client in a guest workspace.
+    if current_actor().role == ROLE_GUEST:
+        from app.ai.mock_client import SampleClient
+
+        return SampleClient()
     if settings.use_mock_ai:
         from app.ai.mock_client import MockAIClient
 

@@ -41,6 +41,7 @@ from app.ai.json_parser import AIJSONParseError, AIOutputTruncated
 from app.ai.prompts import PROMPT_VERSION
 from app.models import AIOutput, Lead, WorkflowEvent
 from app.models.ai_output import ORIGIN_GENERATED, PURPOSE_OPERATIONAL
+from app.schemas.ai_output import OutreachGenerationOptions
 from app.scoring import fit
 from app.services import fit_queries
 from app.services.seller_profiles import (
@@ -55,6 +56,10 @@ OUTPUT_SCHEMA_VERSION = "v2"
 
 SELLER_SOURCE_ACTIVE = "active_revision"
 SELLER_SOURCE_BUILTIN_DEMO = "builtin_demo"
+
+
+class OutreachBlocked(RuntimeError):
+    """The contact's preference prohibits preparing an outreach message."""
 
 
 class SellerProfileRequired(RuntimeError):
@@ -192,14 +197,24 @@ def ranking_profile_for_seller(seller: SellerContext | None) -> fit.RankingProfi
 
 
 def current_input_hash(
-    lead: Lead, task: str, seller: SellerContext | None, fit_row: Any
+    lead: Lead, task: str, seller: SellerContext | None, fit_row: Any,
+    snapshot: dict[str, Any] | None = None,
 ) -> str:
     """Hash of the context generation would build right now -- compared with
     a draft's recorded `input_hash` to detect changed company, ranking or
     seller inputs. `fit_row` is the lead's current ranking under `seller`'s
     target preferences (or None), prefetched so a page of leads needs one
     query, not one per lead."""
-    return _hash_input(_context_from(lead, task, seller, fit_row))
+    ctx = _context_from(lead, task, seller, fit_row)
+    # Style belongs to the saved draft. Rebuild the seller, facts, ranking
+    # and permissions from live data rather than trusting the old snapshot.
+    if snapshot and snapshot.get("writing_preferences"):
+        ctx["writing_preferences"] = snapshot["writing_preferences"]
+    if snapshot and "signature" not in (snapshot.get("seller") or {}) and ctx.get("seller"):
+        # Older signed profiles already included the signature in their
+        # content hash, but did not pass it through as a separate field.
+        ctx["seller"].pop("signature", None)
+    return _hash_input(ctx)
 
 
 def _build_context(
@@ -237,13 +252,34 @@ def _context_from(
     )
 
 
+def _finish_email(raw: Any, ctx: dict[str, Any]) -> Any:
+    """Format generated text once, before validation, hashing and review."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("email_body"), str):
+        return raw  # validation below reports the actual schema issue
+    body = (raw["email_body"].replace("\r\n", "\n").replace("\r", "\n")
+            .replace("\\r\\n", "\n").replace("\\n", "\n").strip())
+    if not body:
+        return {**raw, "email_body": ""}
+    seller = ctx.get("seller") or {}
+    signature = seller.get("signature")
+    if signature and not body.endswith("\n" + signature):
+        # Some providers close with the company even when asked to omit it.
+        body = body.removesuffix(f"Best,\n{seller['company_name']}").rstrip()
+        body = f"{body}\n\n{signature}"
+    if seller.get("profile_kind") == "demo" and (
+        "demonstration" not in body.lower() or "not a real offer" not in body.lower()
+    ):
+        body = "Demonstration only. Not a real offer.\n\n" + body
+    return {**raw, "email_body": body}
+
+
 def _run(
     client: AIClient, output_type: str, ctx: dict[str, Any]
 ) -> dict[str, Any]:
     try:
         if output_type == "company_summary":
             return validate_summary(client.generate_company_summary(ctx), ctx)
-        return validate_outreach(client.generate_outreach(ctx), ctx)
+        return validate_outreach(_finish_email(client.generate_outreach(ctx), ctx), ctx)
     except AIJSONParseError as e:
         # The parser's message is a JSON position/type error, not reply text.
         code = "truncated_output" if isinstance(e, AIOutputTruncated) else "invalid_json"
@@ -262,15 +298,27 @@ def _generate(
     seller: SellerContext | None,
     purpose: str = PURPOSE_OPERATIONAL,
     client: AIClient | None = None,
+    options: OutreachGenerationOptions | None = None,
 ) -> AIOutput:
     client = client if client is not None else get_ai_client()
     ctx = _build_context(session, lead, output_type, seller)
+    if options and (preferences := options.writing_preferences()):
+        ctx["writing_preferences"] = preferences
     try:
         content = _run(client, output_type, ctx)
     except GenerationOutputInvalid as error:
         error.usage = client.last_usage
         raise
     input_hash = _hash_input(ctx)
+    if output_type == "outreach_email" and purpose == PURPOSE_OPERATIONAL:
+        # Only lock at save time, never across the provider call. A draft or
+        # contact hold could have been saved while generation was in flight.
+        from app.services.draft_review import lock_draft_lead
+        from app.models.lead import DISQUALIFIED_STATUSES
+        fresh = lock_draft_lead(session, lead.id)
+        if fresh is None or fresh.status in DISQUALIFIED_STATUSES:
+            raise OutreachBlocked("This lead is no longer available for outreach.")
+        _check_expected_draft(session, lead.id, options)
 
     output = AIOutput(
         lead_id=lead.id,
@@ -331,11 +379,26 @@ def generate_summary_for_lead(
     return _generate(session, lead, "company_summary", "ai_summary_generated", resolved)
 
 
+def _check_expected_draft(
+    session: Session, lead_id: UUID, options: OutreachGenerationOptions | None,
+) -> None:
+    if options and options.expected_output_id is not None:
+        from app.services.draft_review import current_drafts_by_lead
+        current = current_drafts_by_lead(session, [lead_id]).get(lead_id)
+        if not current or current.id != options.expected_output_id:
+            raise OutreachBlocked("The draft changed. Reload the latest version before regenerating.")
+
+
 def generate_outreach_for_lead(
-    session: Session, lead: Lead, *, seller: SellerContext | None = None
+    session: Session, lead: Lead, *, seller: SellerContext | None = None,
+    options: OutreachGenerationOptions | None = None,
 ) -> AIOutput:
     """Outreach needs a seller: an explicitly activated revision, or the
     demo's explicit override. Without one nothing is generated."""
+    from app.models.lead import DISQUALIFIED_STATUSES
+    if lead.status in DISQUALIFIED_STATUSES:
+        raise OutreachBlocked("Outreach is blocked by this lead's contact preference.")
+    _check_expected_draft(session, lead.id, options)
     resolved = seller if seller is not None else resolve_active_seller(session)
     if resolved is None:
         raise SellerProfileRequired(
@@ -343,7 +406,7 @@ def generate_outreach_for_lead(
             "activate a reviewed revision on the Seller page before "
             "generating outreach."
         )
-    return _generate(session, lead, "outreach_email", "outreach_generated", resolved)
+    return _generate(session, lead, "outreach_email", "outreach_generated", resolved, options=options)
 
 
 def record_generation_rejected(

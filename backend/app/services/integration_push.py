@@ -22,7 +22,10 @@ It then focuses on:
 
 from __future__ import annotations
 
-from app.core.actor import actor_label
+import re
+
+from app.core.actor import actor_label, current_actor
+from app.core.hashing import content_hash as canonical_hash
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -278,12 +281,70 @@ def _payload(session: Session, lead: Lead, approved_draft: AIOutput,
         detected_pain_points=detected_pains or None,
         outreach_subject=outreach_subject,
         call_note=call_note,
-        lead_url=build_lead_url(lead.id),
+        lead_url=build_lead_url(lead.id, settings.public_app_url),
     )
 
 
+class PreviewError(RuntimeError):
+    """The proposed message or destination is no longer confirmed."""
+
+
+def _destination(lead: Lead, draft: AIOutput, review_url: str | None) -> tuple[str, str, str]:
+    actor = current_actor()
+    if actor.role == "guest" or draft.seller_profile_kind == "demo":
+        return "", "Demo workspace", "Simulation only"
+    if (actor.role == "operator" and actor.workspace_id == lead.workspace_id
+            and str(lead.workspace_id) == settings.slack_workspace_id and review_url
+            and settings.slack_workspace_name.strip() and settings.slack_channel_name.strip()
+            and re.fullmatch(r"https://hooks\.slack\.com/services/[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+",
+                             settings.slack_webhook_url)):
+        return settings.slack_webhook_url, settings.slack_workspace_name, settings.slack_channel_name
+    return "", "Private workspace", "Simulation only · Slack not configured"
+
+
+def _prepare(session: Session, lead: Lead, state, ranking):
+    review_url = build_lead_url(lead.id, settings.public_app_url)
+    webhook, workspace, channel = _destination(lead, state.draft, review_url)
+    payload = _payload(session, lead, state.draft, ranking)
+    preview = {
+        "mode": "real" if webhook else "mock", "workspace": workspace, "channel": channel,
+        "text": payload["text"], "review_url": review_url,
+        "requires_confirmation": not ranking or ranking.band != fit.BAND_STRONG,
+        "approved_output_id": state.draft.id, "approved_content_hash": state.draft_content_hash,
+    }
+    preview["preview_hash"] = canonical_hash({
+        "preview": preview, "lead_id": lead.id, "owner": lead.workspace_id,
+        "review_id": state.review.id, "ranking_id": ranking.id if ranking else None,
+        "destination": webhook,
+    })
+    return preview, payload, webhook
+
+
+def _unresolved(session: Session, lead_id: UUID):
+    # An edit or a newer attempt must never hide an older unknown outcome.
+    return session.scalar(select(IntegrationPush).where(
+        IntegrationPush.lead_id == lead_id, IntegrationPush.integration_type == SLACK,
+        IntegrationPush.status.in_((PUSH_UNKNOWN, PUSH_PENDING)),
+    ).order_by(IntegrationPush.created_at, IntegrationPush.id).limit(1)
+        .execution_options(populate_existing=True))
+
+
+def preview_slack(session: Session, lead: Lead) -> dict:
+    ranking = current_ranking(session, lead)
+    if ranking is None:
+        raise PreviewError("Rank this lead before previewing Slack.")
+    state = _gate(session, lead)
+    unresolved = _unresolved(session, lead.id)
+    if unresolved is not None:
+        if unresolved.status == PUSH_UNKNOWN:
+            raise DeliveryOutcomeUnknownError(unresolved)
+        raise DeliveryInProgressError(unresolved)
+    return _prepare(session, lead, state, ranking)[0]
+
+
 def deliver_lead_to_slack(session: Session, lead: Lead, *, redeliver: bool = False,
-                          actor: str = "api", ranking: LeadFitScore | None = None) -> DispatchResult:
+                          actor: str = "api", ranking: LeadFitScore | None = None,
+                          preview_hash: str | None = None) -> DispatchResult:
     """The single Slack dispatch point (Phase 11 delivery ledger).
 
     1. The unchanged gates: blocked status, incomplete import, a current
@@ -311,14 +372,17 @@ def deliver_lead_to_slack(session: Session, lead: Lead, *, redeliver: bool = Fal
     Which leads may be pushed by ranking (Hot, or force) is the callers'
     rule; this function enforces the rules no ranking can override.
     """
+    # Lock before rechecking the current approval and the claim ledger. The
+    # lock is released by the short claim commit before any network call.
+    session.refresh(lead, with_for_update=True)
     state = _gate(session, lead)
-    if ranking is None:
+    if ranking is None or preview_hash is not None:
         ranking = current_ranking(session, lead)
     draft, content_hash = state.draft, state.draft_content_hash
-    latest = _latest_attempt(session, draft.id, content_hash)
+    latest = _unresolved(session, lead.id)
     if latest is not None:
         if latest.status == PUSH_PENDING:
-            if _now() - _aware(latest.claimed_at) < timedelta(seconds=CLAIM_STALE_SECONDS):
+            if _now() - _aware(latest.claimed_at or latest.created_at) < timedelta(seconds=CLAIM_STALE_SECONDS):
                 raise DeliveryInProgressError(latest)
             expired = session.execute(
                 update(IntegrationPush)
@@ -337,13 +401,23 @@ def deliver_lead_to_slack(session: Session, lead: Lead, *, redeliver: bool = Fal
                 raise DeliveryOutcomeUnknownError(latest)
         if latest.status == PUSH_UNKNOWN:
             raise DeliveryOutcomeUnknownError(latest)
-        if latest.status in SUCCESS_STATUSES and not redeliver:
-            return DispatchResult(latest, sent=False, replay=True)
-
-    attempt = (latest.attempt if latest is not None else 0) + 1
-    mode = "real" if settings.slack_webhook_url else "mock"
+    preview, payload, webhook = _prepare(session, lead, state, ranking)
+    mode = preview["mode"]
+    if (webhook or preview_hash is not None) and preview_hash != preview["preview_hash"]:
+        raise PreviewError("Review the current Slack message and destination before confirming delivery.")
+    # A simulation cannot count as a real delivery. An actual delivery cannot
+    # be repeated via force, redeliver, a job or a stale confirmation.
+    delivered = session.scalar(select(IntegrationPush).where(
+        IntegrationPush.lead_id == lead.id, IntegrationPush.approved_output_id == draft.id,
+        IntegrationPush.approved_content_hash == content_hash, IntegrationPush.integration_type == SLACK,
+        IntegrationPush.status == (PUSH_SUCCESS if webhook else PUSH_MOCK_SUCCESS),
+    ).order_by(IntegrationPush.created_at.desc(), IntegrationPush.id.desc()).limit(1))
+    if delivered is not None and (webhook or not redeliver):
+        return DispatchResult(delivered, sent=False, replay=True)
+    latest = _latest_attempt(session, draft.id, content_hash)
+    attempt = ((latest.attempt or 0) if latest is not None else 0) + 1
     push = IntegrationPush(
-        lead_id=lead.id, integration_type=SLACK, payload=_payload(session, lead, draft, ranking),
+        lead_id=lead.id, integration_type=SLACK, payload=payload,
         status=PUSH_PENDING, delivery_key=f"slack:{draft.id}:{content_hash}:{attempt}",
         approved_output_id=draft.id, approved_content_hash=content_hash, attempt=attempt,
         delivery_mode=mode, claimed_by=actor_label(), claimed_at=_now(),
@@ -363,7 +437,7 @@ def deliver_lead_to_slack(session: Session, lead: Lead, *, redeliver: bool = Fal
         raise DeliveryInProgressError(other) from None
     session.commit()  # the claim is durable before any byte is sent
 
-    status, response_text = send_slack_payload(settings.slack_webhook_url, push.payload)
+    status, response_text = send_slack_payload(webhook, push.payload)
     outcome = {PUSH_SUCCESS: "delivered", PUSH_MOCK_SUCCESS: "mock_delivered",
                PUSH_FAILED: "not_delivered", PUSH_UNKNOWN: "outcome_unknown"}.get(status, "unexpected_status")
     recorded = session.execute(

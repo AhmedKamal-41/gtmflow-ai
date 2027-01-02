@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import BatchDetailPage from "./page";
@@ -104,6 +104,8 @@ vi.mock("@/lib/api", async () => {
       ),
     ),
     getLeadFitScore: vi.fn(() => Promise.reject(new Error("per-lead request not expected"))),
+    listBatchJobs: vi.fn(() => Promise.resolve(pageOf([], 0))),
+    getDraftEligibility: vi.fn(() => Promise.resolve({ total: 3, eligible_count: 2, existing_drafts: 0, blocked: 1, incomplete: false })),
     scoreBatchFit: vi.fn(),
     pushHotLeads: vi.fn(() => Promise.resolve({ pushed: 0, hot_leads_found: 0, skipped: 0, failed: 0 })),
   };
@@ -116,39 +118,40 @@ beforeEach(async () => {
 });
 
 describe("BatchDetailPage", () => {
-  it.each([
-    ["scoreBatchFit", /rank leads/i],
-    ["pushHotLeads", /send approved hot leads/i],
-  ] as const)("a late %s action cannot replace the newly selected batch", async (method, button) => {
+  it("offers one ranking action and directs Slack handoffs to individual leads", async () => {
     const api = await import("@/lib/api");
-    let finish: () => void = () => {};
-    const response = {
-      batch_id: "batch-1", profile_id: "p", profile_version: "4",
-      attempted: 3, newly_scored: 3, skipped_unchanged: 0, failed: 0,
-      pushed: 0, hot_leads_found: 0, skipped: 0, blocked: 0, results: [],
-      summary: {
-        batch_id: "batch-1", ranking_state: "ready", profile_id: "p", profile_version: "4", targeting_hash: "h",
-        total_leads: 3, scored_leads: 3, unscored_leads: 0, outdated_leads: 0,
-        score_rows: 3, strong_match: 3, partial_match: 0, weak_match: 0,
-        insufficient_evidence: 0, hot: 3, warm: 0, cold: 0, average_fit_score: 100,
-      },
-    };
-    // Only the action is held; the real page can finish loading batch 2.
-    // One fixture answers both actions, so the mock is typed loosely.
-    vi.mocked(api[method]).mockImplementationOnce((() => new Promise<typeof response>((resolve) => {
-      finish = () => resolve(response);
-    })) as never);
+    render(<BatchDetailPage />);
+    await screen.findByText("Company A");
+    expect(screen.getAllByRole("button", { name: /^Rank / })).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: /push|send|handoff/i })).not.toBeInTheDocument();
+    expect(screen.getByText(/Preview and confirm each Slack handoff/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Company A" })).toHaveAttribute("href", "/leads/lead-a");
+    expect(api.pushHotLeads).not.toHaveBeenCalled();
+    expect(api.scoreBatchFit).not.toHaveBeenCalled();
+  });
+
+  it("retries a failed import load", async () => {
+    const api = await import("@/lib/api");
+    vi.mocked(api.getBatch).mockRejectedValueOnce(new Error("offline"));
+    render(<BatchDetailPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Retry loading import" }));
+    expect(await screen.findByRole("heading", { name: "Real cohort" })).toBeInTheDocument();
+  });
+
+  it("ignores a late response for a different import", async () => {
+    const api = await import("@/lib/api");
+    let finish!: () => void;
+    vi.mocked(api.getBatch).mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ id: "batch-1", name: "Real cohort", source: "csv", total_leads: 3,
+        processed_leads: 3, status: "uploaded", created_at: "", updated_at: "" });
+    }));
     const { rerender } = render(<BatchDetailPage />);
-    await screen.findByRole("heading", { name: "Real cohort" });
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: button })));
     useParamsMock.mockReturnValue({ batchId: "batch-2" });
     rerender(<BatchDetailPage />);
     await screen.findByRole("heading", { name: "Other cohort" });
     await act(async () => finish());
-    await waitFor(() => expect(screen.getByRole("button", { name: button })).toBeEnabled());
     expect(screen.getByRole("heading", { name: "Other cohort" })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Real cohort" })).not.toBeInTheDocument();
-    expect(api.getBatch).toHaveBeenLastCalledWith("batch-2");
   });
 
   it("loads each kind of per-lead data with one bounded request, never one per lead", async () => {
@@ -166,49 +169,31 @@ describe("BatchDetailPage", () => {
     render(<BatchDetailPage />);
     await screen.findByText("Company A");
     expect(screen.queryByText(/Legacy/)).not.toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Ranking against seller profile version 4" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "How well these leads fit" })).toBeInTheDocument();
     const table = within(screen.getByRole("table"));
     expect(table.getByText("Hot")).toBeInTheDocument(); // lead-a
     expect(table.getByText("Needs data")).toBeInTheDocument(); // lead-c: too little evidence, not "Cold"
     expect(table.getByText("Not ranked")).toBeInTheDocument(); // lead-b
-    expect(screen.queryByText("coverage 100%")).not.toBeInTheDocument(); // details hidden for reps
+    expect(screen.queryByText("Evidence coverage 100%")).not.toBeInTheDocument(); // details hidden for reps
     fireEvent.click(screen.getByRole("button", { name: "Show ranking details" }));
-    expect(screen.getByText("coverage 100%")).toBeInTheDocument();
-    expect(screen.getByText("missing: company size, location")).toBeInTheDocument();
+    expect(screen.getByText("Evidence coverage 100%")).toBeInTheDocument();
+    expect(screen.getByText("Missing company size, location")).toBeInTheDocument();
     // Current eligibility reason and readiness gaps, for ranked AND unranked leads.
     expect(
-      screen.getByText(/Excluded: lead status 'do_not_contact' blocks outreach delivery/),
+      screen.getByText(/Excluded · lead status 'do not contact' blocks outreach delivery/),
     ).toBeInTheDocument();
-    expect(screen.getAllByText(/Not ready: no seller profile, no contact email, no draft/)).toHaveLength(3);
+    expect(screen.getAllByText(/Email needs attention · no seller profile, no contact email, no draft/)).toHaveLength(3);
     // Distinct-lead summary, with outdated rankings and history reported separately.
-    expect(screen.getByText(/2 of 3 leads ranked \(1 only against earlier target customers\)/)).toBeInTheDocument();
-    expect(screen.getByText(/5 stored rows incl\. history/)).toBeInTheDocument();
+    expect(screen.getByText(/2 of 3 leads ranked. 1 lead needs a fresh ranking/)).toBeInTheDocument();
+    expect(screen.getByText(/5 rankings including previous versions/)).toBeInTheDocument();
   });
 
-  it("disables push and explains why when the batch import is incomplete", async () => {
+  it("directs an interrupted import back to the resume controls", async () => {
     fixtures.batch.status = "uploading";
-    const api = await import("@/lib/api");
     render(<BatchDetailPage />);
     await screen.findByText("Company A");
-    expect(screen.getByText(/import is incomplete \(status 'uploading'\)/)).toBeInTheDocument();
-    const push = screen.getByRole("button", { name: /send approved hot leads/i });
-    expect(push).toBeDisabled();
-    await act(async () => fireEvent.click(push));
-    expect(api.pushHotLeads).not.toHaveBeenCalled();
-  });
-
-  it("re-checks the batch right before pushing", async () => {
-    const api = await import("@/lib/api");
-    render(<BatchDetailPage />);
-    await screen.findByText("Company A");
-    fixtures.batch.status = "partial"; // changed after the page loaded
-    await act(async () =>
-      fireEvent.click(screen.getByRole("button", { name: /send approved hot leads/i })),
-    );
-    // Both the refreshed banner and the action error say so.
-    await waitFor(() =>
-      expect(screen.getAllByText(/import is incomplete \(status 'partial'\)/)).toHaveLength(2),
-    );
-    expect(api.pushHotLeads).not.toHaveBeenCalled();
+    expect(screen.getByRole("link", { name: "Resume the import" })).toHaveAttribute("href", "/imports");
+    expect(screen.getByRole("button", { name: "Rank all leads" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Generate outreach drafts" })).toBeDisabled();
   });
 });

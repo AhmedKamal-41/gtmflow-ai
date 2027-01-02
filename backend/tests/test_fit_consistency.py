@@ -431,15 +431,15 @@ def test_drafts_sharing_a_timestamp_have_one_current_draft(
     batch = _batch(db_session)
     lead = _lead(db_session, batch, "Twin Drafts Co")
     same = datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc)
-    content = {
-        "subject": "s", "email_body": "b", "personalization_points": [],
-        "call_note": "", "confidence": "high",
-    }
-    low = AIOutput(id=uuid.UUID(int=10), lead_id=lead.id, output_type="outreach_email",
-                   content=content, model_used="mock", prompt_version="v1", created_at=same)
-    high = AIOutput(id=uuid.UUID(int=11), lead_id=lead.id, output_type="outreach_email",
-                    content=content, model_used="mock", prompt_version="v1", created_at=same)
-    db_session.add_all([low, high])
+    # Use two approvable drafts with complete seller and input snapshots.
+    # A legacy row without these details must never be approved.
+    for _ in range(2):
+        response = client.post(f"/api/leads/{lead.id}/generate-outreach")
+        assert response.is_success, response.text
+    low, high = db_session.scalars(
+        select(AIOutput).where(AIOutput.lead_id == lead.id).order_by(AIOutput.id)
+    ).all()
+    low.created_at = high.created_at = same
     db_session.commit()
 
     latest = client.get(

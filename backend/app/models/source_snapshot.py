@@ -9,6 +9,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import Uuid
 
 from app.core.database import Base
+from app.core.workspace import WorkspaceRecord
 
 if TYPE_CHECKING:
     from app.models.company_identity import CompanyIdentity
@@ -16,7 +17,7 @@ if TYPE_CHECKING:
     from app.models.lead import Lead
 
 
-class SourceSnapshot(Base):
+class SourceSnapshot(WorkspaceRecord, Base):
     """One specific pull of an external dataset (e.g. one PDL/HF release).
 
     Deliberately keeps the *source's* claimed acquisition date

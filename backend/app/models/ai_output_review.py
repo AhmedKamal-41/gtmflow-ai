@@ -9,6 +9,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import Uuid
 
 from app.core.database import Base
+from app.core.workspace import WorkspaceRecord
 
 if TYPE_CHECKING:
     from app.models.ai_output import AIOutput
@@ -18,7 +19,7 @@ REVIEW_KIND_OPERATIONAL_OUTREACH = "operational_outreach"
 REVIEW_KIND_TRAINING_ANNOTATION = "training_annotation"
 
 
-class AIOutputReview(Base):
+class AIOutputReview(WorkspaceRecord, Base):
     """A single review decision against one exact, identified AIOutput.
 
     Immutable once written: a changed decision (e.g. approve -> reject) is a

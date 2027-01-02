@@ -9,6 +9,7 @@ exercises its same-origin API proxy. No deployment or external calls.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 import re
@@ -21,7 +22,7 @@ import time
 from uuid import UUID, uuid4
 
 import httpx
-from sqlalchemy import create_engine, inspect, select
+from sqlalchemy import MetaData, create_engine, inspect, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
@@ -33,7 +34,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database-url")
     parser.add_argument("--with-frontend", action="store_true")
+    parser.add_argument("--browser-only", action="store_true",
+                        help="Run interactive journeys with Chromium, a local SMTP sink and a built frontend.")
     args = parser.parse_args()
+    if args.browser_only:
+        args.with_frontend = True
     checks: list[str] = []
     processes = []
 
@@ -54,7 +59,13 @@ def main() -> None:
                "ALLOWED_ORIGINS": "http://127.0.0.1:13000", "PYTHONUNBUFFERED": "1",
                "NEXT_TELEMETRY_DISABLED": "1", "API_PROXY_TARGET": "http://127.0.0.1:18000",
                "NEXT_PUBLIC_API_BASE_URL": "", "SELF_SIGNUP_ENABLED": "true", "GUEST_ACCESS_ENABLED": "true",
-               "SMTP_HOST": ""}
+               "SMTP_HOST": "", "ALLOW_TEST_EMAIL": "true"}
+        if args.browser_only:
+            env.update({"GTMFLOW_TEST_LOOPBACK_MAIL": "1", "PUBLIC_APP_URL": "https://review.example.test",
+                        "SELF_SIGNUP_ROLE": "operator", "SIGNUP_ALLOWED_EMAIL_DOMAINS": "",
+                        "SMTP_HOST": "127.0.0.1", "SMTP_PORT": "18025", "SMTP_STARTTLS": "false",
+                        "SMTP_USERNAME": "", "SMTP_PASSWORD": "", "EMAIL_FROM": "demo@example.test",
+                        "ALLOW_TEST_EMAIL": "false", "WIDTHS": "360,390,1280"})
         for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
             env.pop(key, None)
         os.environ.update({key: env[key] for key in ("DATABASE_URL", "USE_MOCK_AI", "OPENAI_API_KEY", "SLACK_WEBHOOK_URL")})
@@ -63,55 +74,76 @@ def main() -> None:
 
         def run(*command, extra_env=None):
             result = subprocess.run(command, cwd=BACKEND, env={**env, **(extra_env or {})},
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300 if args.browser_only else 120)
             if result.returncode:
                 # Commands never contain passwords/keys, and their tools do
                 # not echo them. Keep failures useful without dumping data.
-                raise RuntimeError(f"{command[2:]} failed:\n{result.stdout[-4000:]}")
+                raise RuntimeError(f"{command[1:]} failed:\n{result.stdout[-4000:]}")
 
         def migration(*command):
             run(sys.executable, "-m", "alembic", *command)
 
         if engine.dialect.name == "postgresql":
             migration("upgrade", "0011_slack_delivery_ledger")
-        from app.models import AIOutput, AIOutputReview, Lead, LeadBatch, WorkflowEvent
+        from app.core.database import Base
+        from app.models import AIOutput, AIOutputReview, WorkflowEvent
         from app.models.auth import UserSession
         if engine.dialect.name == "sqlite":
             # Historical migrations target PostgreSQL. SQLite is the
             # Docker-free mock smoke path, not migration verification.
-            from app.core.database import Base
             Base.metadata.create_all(engine)
         from app.models.background_job import BackgroundJob
         from app.models.integration_push import IntegrationPush
 
-        # Seed a legacy batch, lead, output, approval and audit row BEFORE
-        # the auth migrations. Compare every column after upgrade/rollback.
+        # Use reflected tables so a current ORM default cannot write into a
+        # column missing from the 0011 database. Compare all original columns.
+        names = ("lead_batches", "leads", "ai_outputs", "ai_output_reviews", "workflow_events")
+        sentinel = MetaData()
+        sentinel.reflect(bind=engine, only=names)
+        now = datetime.now(timezone.utc)
         legacy_id = uuid4()
-        with Session(engine) as session:
-            batch = LeadBatch(name="synthetic migration sentinel", source="synthetic", total_leads=1)
-            session.add(batch)
-            session.flush()
-            lead = Lead(batch_id=batch.id, company_name="Synthetic migration sentinel", status="do_not_contact")
-            session.add(lead)
-            session.flush()
-            output = AIOutput(lead_id=lead.id, output_type="outreach_email", content={"body": "historical sentinel"}, model_used="mock")
-            session.add(output)
-            session.flush()
-            session.add(AIOutputReview(lead_id=lead.id, ai_output_id=output.id, decision="approve",
-                                      reviewer_label="local-demo-unauthenticated", content_hash="0" * 64))
-            session.execute(WorkflowEvent.__table__.insert().values(id=legacy_id, lead_id=lead.id,
-                event_type="legacy_sentinel", event_data={"actor": "local-demo-unauthenticated", "keep": True}))
-            session.commit()
+        with engine.begin() as connection:
+            def seed(table_name, **values):
+                values.setdefault("id", uuid4())
+                values["created_at"] = now
+                if engine.dialect.name == "sqlite":
+                    values["workspace_id"] = UUID(int=0)
+                    values = {k: v.hex if isinstance(v, UUID) else v for k, v in values.items()}
+                connection.execute(sentinel.tables[table_name].insert(), values)
+                return values["id"]
+
+            old_batch = seed("lead_batches", name="synthetic migration sentinel", source="synthetic",
+                             total_leads=1, processed_leads=1, status="uploaded", updated_at=now)
+            old_lead = seed("leads", batch_id=old_batch, company_name="Synthetic migration sentinel",
+                            status="do_not_contact", updated_at=now)
+            old_output = seed("ai_outputs", lead_id=old_lead, output_type="outreach_email", origin="generated",
+                              content={"body": "historical sentinel"}, model_used="mock")
+            seed("ai_output_reviews", lead_id=old_lead, ai_output_id=old_output, decision="approve",
+                 reviewer_label="local-demo-unauthenticated", content_hash="0" * 64,
+                 review_kind="operational_outreach", legacy_unlinked=False)
+            seed("workflow_events", id=legacy_id, lead_id=old_lead,
+                 event_type="legacy_sentinel", event_data={"actor": "local-demo-unauthenticated", "keep": True})
 
         def snapshot():
             with engine.connect() as connection:
-                return {model.__tablename__: [dict(row) for row in connection.execute(select(model.__table__)).mappings()]
-                        for model in (LeadBatch, Lead, AIOutput, AIOutputReview, WorkflowEvent)}
+                return {name: [dict(row) for row in connection.execute(select(sentinel.tables[name])).mappings()]
+                        for name in names}
 
         before = snapshot()
         if engine.dialect.name == "postgresql":
             migration("upgrade", "head")
-            check(snapshot() == before, "auth migrations preserve every sentinel data/audit column")
+            check(snapshot() == before, "auth and workspace migrations preserve every legacy sentinel column")
+            with engine.connect() as connection:
+                check(all(connection.execute(select(table.c.workspace_id)).scalar_one() == UUID(int=0)
+                          for table in (Base.metadata.tables[name] for name in names)),
+                      "all shared sentinel records moved to the archive")
+                check(all(connection.exec_driver_sql(
+                    f"SELECT count(*) FROM gtmflow_pre_0016.{name}").scalar_one() == len(before[name])
+                    for name in names), "restricted recovery snapshot contains every original sentinel")
+                check(connection.exec_driver_sql(
+                    "SELECT event_data FROM gtmflow_pre_0016.workflow_events WHERE event_type = 'legacy_sentinel'"
+                ).scalar_one() == before["workflow_events"][0]["event_data"],
+                    "snapshot preserves original event data")
             migration("check")
             migration("downgrade", "0011_slack_delivery_ledger")
             check(snapshot() == before, "disposable auth downgrade preserves legacy sentinel rows")
@@ -159,6 +191,21 @@ def main() -> None:
                 wait_http(base + "/api/health")
                 check(httpx.get(base + "/login", trust_env=False).status_code == 200, "production frontend serves sign-in")
 
+            if args.browser_only:
+                start(["app.jobs.worker", "--poll-seconds", "0.2"], guard=True)
+                # Give each journey its own Chromium process and cookie jar.
+                for flow in ("private", "demo", "navigation"):
+                    for width in ("360", "390", "1280"):
+                        run(sys.executable, f"scripts/check_{flow}_browser.py",
+                            extra_env={"WIDTHS": width, "PRIVATE_WIDTH": width})
+                        check(True, f"{flow} browser checks at {width} pixels")
+                        print(f"PASS {flow} {width}px", file=sys.stderr, flush=True)
+                with Session(engine) as session:
+                    check(not session.scalar(select(IntegrationPush.id).where(IntegrationPush.status == "success")),
+                          "no real deliveries during browser tests")
+                print(json.dumps({"passed": True, "checks": checks}, indent=2))
+                return
+
             with httpx.Client(base_url=base, timeout=30, trust_env=False) as client:
                 def request(method, path, code=200, **kwargs):
                     response = client.request(method, path, **kwargs)
@@ -187,11 +234,37 @@ def main() -> None:
                     visit("POST", "/api/auth/verify-email", 400, json={"email": address, "code": codes[0]})
                     visit("POST", "/api/auth/logout", 204, headers={"X-CSRF-Token": member["csrf_token"]})
                     visit("POST", "/api/auth/login", json={"username": address, "password": password})
+                    check(visit("GET", "/api/inbox")["total"] == 0, "verified user starts with an empty workspace")
+                    visit("POST", "/api/auth/forgot-password", 202, json={"email": address})
+                    # Recovery email is sent in a background task after the 202.
+                    deadline = time.monotonic() + 5
+                    resets = []
+                    while not resets and time.monotonic() < deadline:
+                        reset_log = Path(processes[0][1].name).read_text()
+                        resets = re.findall(rf"password reset code for {re.escape(address)}: (\d{{6}})", reset_log)
+                        if not resets:
+                            time.sleep(0.05)
+                    check(len(resets) == 1, "one local password reset code issued")
+                    updated = secrets.token_urlsafe(24)
+                    visit("POST", "/api/auth/reset-password",
+                          json={"email": address, "code": resets[0], "password": updated})
+                    visit("GET", "/api/inbox", 401)
+                    visit("POST", "/api/auth/login", 401, json={"username": address, "password": password})
+                    visit("POST", "/api/auth/login", json={"username": address, "password": updated})
                 with httpx.Client(base_url=base, timeout=30, trust_env=False) as guest:
                     response = guest.post("/api/auth/guest", json={})
                     check(response.status_code == 200 and response.json()["role"] == "guest", "guest session through the proxy")
                     guest.headers["X-CSRF-Token"] = response.json()["csrf_token"]
                     check(guest.get("/api/metrics/dashboard").status_code == 200, "guest can use the app (mock-only server)")
+                    inbox = guest.get("/api/inbox").json()
+                    check(inbox["total"] == 10 and len({row["company_name"] for row in inbox["items"]}) == 10,
+                          "ten isolated fictional leads")
+                    check(guest.post("/api/demo/reset", json={}).status_code == 200,
+                          "guest can restore the original examples")
+                    after = guest.get("/api/inbox").json()
+                    check(after["total"] == 10 and not (
+                        {row["id"] for row in after["items"]} & {row["id"] for row in inbox["items"]}
+                    ), "reset replaces the previous samples without duplicating leads")
                 request("GET", "/api/leads", 401)
                 request("POST", "/api/demo/run", 401)
                 request("POST", "/api/auth/login", 401, json={"username": "release-operator", "password": "incorrect"})
@@ -251,14 +324,19 @@ def main() -> None:
                 request("POST", f"/api/leads/{first}/reject-outreach", json={**drafts[first], "reason": "synthetic check"})
                 request("POST", f"/api/leads/{first}/push", 409, json={"redeliver": True})
                 request("POST", f"/api/leads/{first}/approve-outreach", json=drafts[first])
-                delivered = request("POST", f"/api/leads/{first}/push", json={})
+                prior_simulations = request("GET", "/api/inbox")["counts"]["simulated"]
+                preview = request("GET", f"/api/leads/{first}/push-preview")
+                check(preview["mode"] == "mock" and not preview["requires_confirmation"]
+                      and preview["approved_output_id"] == drafts[first]["ai_output_id"],
+                      "Slack preview binds the approved version to a simulated destination")
+                delivered = request("POST", f"/api/leads/{first}/push", json={"preview_hash": preview["preview_hash"]})
+                check(preview["text"] == delivered["payload"]["text"], "handoff matches its preview")
                 check(delivered["status"] == "mock_success", "delivery remains mock")
                 replay = request("POST", f"/api/leads/{first}/push", json={})
                 check(replay["replay"] and replay["id"] == delivered["id"], "repeat delivery replays without another send")
                 job("push_hot")
                 # Explicit synthetic unknown outcome, confined to this
                 # disposable database, exercises the real resolution API.
-                from uuid import UUID
                 with Session(engine) as session:
                     row = session.get(IntegrationPush, UUID(delivered["id"]))
                     row.status = "unknown"
@@ -270,6 +348,11 @@ def main() -> None:
                 metrics = request("GET", "/api/metrics/dashboard")
                 check(0 <= metrics["approval_rate"] <= 100 and metrics["data_mode"] == "mock_only"
                       and metrics["real_messages_delivered"] == 0, "cohort metrics bounded and explicitly mock")
+                counts = request("GET", "/api/inbox")["counts"]
+                check(counts["sent"] == 0 and counts["simulated"] == prior_simulations + len(hot_ids)
+                      and metrics["lead_counts"]["simulated"] == counts["simulated"]
+                      and metrics["lead_counts"]["contacted"] == 0,
+                      "inbox and dashboard count each simulated draft once and report no contact")
                 live_cookie = client.cookies.get("gtmflow_session")
                 request("POST", "/api/auth/logout", 204)
                 client.cookies.clear()

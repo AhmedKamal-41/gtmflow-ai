@@ -1,5 +1,6 @@
 from fastapi import APIRouter
 
+from app.api.activity import router as activity_router
 from app.api.ai import router as ai_router
 from app.api.assistant import router as assistant_router
 from app.api.annotation import router as annotation_router
@@ -18,6 +19,7 @@ from app.api.workspace import router as workspace_router
 
 router = APIRouter()
 router.include_router(health_router)
+router.include_router(activity_router)
 router.include_router(batches_router)
 router.include_router(leads_router)
 router.include_router(fit_scoring_router)

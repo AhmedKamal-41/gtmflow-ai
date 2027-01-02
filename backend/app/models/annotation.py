@@ -23,6 +23,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import Uuid
 
 from app.core.database import Base
+from app.core.workspace import WorkspaceRecord
 
 SPLIT_TRAIN = "train"
 SPLIT_VALIDATION = "validation"
@@ -40,7 +41,7 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-class SplitManifest(Base):
+class SplitManifest(WorkspaceRecord, Base):
     """One frozen, seeded company-group split assignment. Immutable: a
     manifest version is created once and never rewritten, so reviewed
     companies can't be silently reassigned."""
@@ -58,7 +59,7 @@ class SplitManifest(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
 
 
-class CompanySplitAssignment(Base):
+class CompanySplitAssignment(WorkspaceRecord, Base):
     __tablename__ = "company_split_assignments"
     __table_args__ = (
         UniqueConstraint("manifest_version", "lead_id", name="uq_company_split_assignments_manifest_lead"),
@@ -83,7 +84,7 @@ class CompanySplitAssignment(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
 
 
-class AnnotationCandidate(Base):
+class AnnotationCandidate(WorkspaceRecord, Base):
     """One (company, task) example reserved for human annotation.
 
     `source_output_id` is NULL until a candidate output is generated with an
@@ -117,7 +118,7 @@ class AnnotationCandidate(Base):
     lead = relationship("Lead")
 
 
-class TrainingAnnotation(Base):
+class TrainingAnnotation(WorkspaceRecord, Base):
     """One human annotation decision on one candidate. Append-only: a
     changed decision is a new row; the latest row per candidate is
     authoritative. `submission_id` (client-generated) makes retries of the
