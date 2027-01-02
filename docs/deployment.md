@@ -83,6 +83,7 @@ The checks cover keyboard navigation, retry and expired sessions, guest approval
 | Symptom | Recovery |
 |---|---|
 | Session expired during an import | Sign back into the same account. Use the original CSV, column mapping, duplicate policy and explicit resume ID. |
+| Worker logs `waiting_for_schema` | The database is unavailable or behind this build. The worker checks for committed migrations every two seconds for up to two minutes before any cleanup or job claim. If it exits with `schema_wait_timeout`, check the API migration, database access and release version before restarting. |
 | Job stays queued | Check the worker and its database settings. Queuing a second job will not repair a disconnected worker. |
 | Worker stopped mid-job | Restart a compatible worker. A hard stop leaves a lease for 60 seconds by default. Completed items stay committed. Inspect failed and skipped items separately. |
 | Model request timed out | Inspect provider status and item outcomes before retrying. A provider may have billed the original request. Generation never grants approval. |

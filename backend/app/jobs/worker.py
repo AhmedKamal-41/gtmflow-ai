@@ -17,16 +17,75 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import sys
 import time
+from functools import lru_cache
+from pathlib import Path
+from threading import Event
 
+from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
+from sqlalchemy import inspect
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.core.database import get_sessionmaker
+from app.core.database import Base, get_sessionmaker
 from app.jobs.queue import claim_next, new_worker_id
 from app.jobs.runner import run_job
 from app.services.guest_demo import cleanup_expired_guests
+
+SCHEMA_TIMEOUT = 120.0
+SCHEMA_POLL_INTERVAL = 2.0
+
+
+@lru_cache(maxsize=1)
+def _release_heads() -> frozenset[str]:
+    scripts = ScriptDirectory(str(Path(__file__).resolve().parents[2] / "alembic"))
+    return frozenset(scripts.get_heads())
+
+
+def _schema_ready(factory) -> bool:
+    """Read-only. A fresh transaction on each attempt sees committed migrations."""
+    with factory() as session:
+        conn = session.connection()
+        if conn.dialect.name == "postgresql":
+            # Do not sit behind a migration's exclusive locks indefinitely.
+            conn.exec_driver_sql("SET LOCAL statement_timeout = '2s'")
+        inspector = inspect(conn)
+        if inspector.has_table("alembic_version"):
+            current = MigrationContext.configure(conn).get_current_heads()
+            return bool(current) and frozenset(current) == _release_heads()
+        # Local ORM-created databases have no revision row. An empty or
+        # partially initialized database must still wait for the API.
+        tables = Base.metadata.tables
+        columns = inspector.get_multi_columns(filter_names=list(tables))
+        return all(
+            set(table.columns.keys()) <= {column["name"] for column in columns.get((table.schema, table.name), [])}
+            for table in tables.values()
+        )
+
+
+def _wait_for_schema(factory, stop: Event) -> bool:
+    deadline = time.monotonic() + SCHEMA_TIMEOUT
+    announced = False
+    while not stop.is_set():
+        try:
+            if _schema_ready(factory):
+                return not stop.is_set()
+        except (SQLAlchemyError, OSError):
+            # Connection failures may include credentials or SQL. Only emit
+            # fixed event names, and close the failed session before retrying.
+            pass
+        if not announced:
+            print(json.dumps({"event": "waiting_for_schema"}), flush=True)
+            announced = True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            print(json.dumps({"event": "schema_wait_timeout"}), flush=True)
+            return False
+        stop.wait(min(remaining, SCHEMA_POLL_INTERVAL))
+    return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -37,18 +96,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--worker-id", default=None)
     args = parser.parse_args(argv)
 
-    stop = {"requested": False}
+    stop = Event()
 
     def _stop(signum, frame):  # noqa: ARG001
-        stop["requested"] = True
+        stop.set()
 
     signal.signal(signal.SIGINT, _stop)
     signal.signal(signal.SIGTERM, _stop)
     worker_id = args.worker_id or new_worker_id()
     factory = get_sessionmaker()
+    if not _wait_for_schema(factory, stop):
+        return 0 if stop.is_set() else 1
     print(json.dumps({"worker": worker_id, "event": "started"}), flush=True)
     next_cleanup = 0.0
-    while not stop["requested"]:
+    while not stop.is_set():
         if time.monotonic() >= next_cleanup:
             next_cleanup = time.monotonic() + 300
             try:
@@ -66,14 +127,16 @@ def main(argv: list[str] | None = None) -> int:
         if job_id is None:
             if args.drain:
                 break
-            time.sleep(args.poll_seconds)
+            stop.wait(args.poll_seconds)
             continue
         outcome = run_job(factory, job_id, worker_id, lease_seconds=args.lease_seconds,
-                          should_stop=lambda: stop["requested"])
+                          should_stop=stop.is_set)
         print(json.dumps({"worker": worker_id, "job_id": str(job_id), "outcome": outcome}), flush=True)
     print(json.dumps({"worker": worker_id, "event": "stopped"}), flush=True)
     return 0
 
 
 if __name__ == "__main__":
+    # Bound libpq connection attempts when the database is still starting.
+    os.environ.setdefault("PGCONNECT_TIMEOUT", "3")
     sys.exit(main())
