@@ -15,9 +15,11 @@
 [![LangGraph](https://img.shields.io/badge/LangGraph-Assistant-1C3C3C?logo=langgraph&logoColor=white)](https://github.com/langchain-ai/langgraph)
 [![OpenAI](https://img.shields.io/badge/OpenAI-GPT--4o%20mini-412991?logo=openai&logoColor=white)](https://openai.com/)
 
-**[🚀 Live Demo](https://gtmflow-ai-production.up.railway.app) · [📖 Walkthrough](docs/demo-script.md) · [🧪 Model Evaluation](docs/ai-workflow.md#ai-evaluated-model-results)**
+**[🚀 Live Demo](https://gtmflow-ai-production.up.railway.app) · [📸 Screenshots](#screenshots) · [📖 Walkthrough](docs/demo-script.md) · [🧪 Model Evaluation](docs/ai-workflow.md#ai-evaluated-model-results)**
 
 </div>
+
+[![GTMFlow Today dashboard showing Loopline Software as a 100/100 match and a Quanta Analytics draft waiting for review](docs/assets/screenshots/today.png)](docs/assets/screenshots/today.png)
 
 ---
 
@@ -45,6 +47,16 @@ A **Next.js** dashboard brings the next action for each lead into one place. **F
 > **Try it in two minutes** — Open the [live demo](https://gtmflow-ai-production.up.railway.app) and choose **Try the demo**. On **Today**, select **Draft email** for Loopline Software. Edit the subject, save the revision, approve it and copy the body. Each guest starts with 10 fictional companies, two Hot matches and one draft waiting for review.
 
 The demo uses local templates and simulates Slack messages. Use a private workspace to import your own contacts and customize your seller profile. **You send the approved email from your own mail client.**
+
+### 📸 Screenshots <a id="screenshots"></a>
+
+Explore the same ten fictional companies across the live demo. Select any screenshot to enlarge it or [view the mobile dashboard](docs/assets/screenshots/today-mobile.png).
+
+| **Leads** · Compare fit scores | **Assistant** · Inspect a shortlist |
+| :---: | :---: |
+| [![Leads sorted by fit with priority filters and the draft stage for each company](docs/assets/screenshots/leads.png)](docs/assets/screenshots/leads.png) | [![Two shortlisted companies with the facts behind their scores and gaps in the data](docs/assets/screenshots/assistant.png)](docs/assets/screenshots/assistant.png) |
+| **Outreach** · Review an email | **Insights** · Track progress |
+| [![Quanta Analytics email draft alongside the contact details and facts used to write it](docs/assets/screenshots/outreach.png)](docs/assets/screenshots/outreach.png) | [![Insights showing two Hot matches, eight Cold matches and one draft awaiting review](docs/assets/screenshots/insights.png)](docs/assets/screenshots/insights.png) |
 
 ### Key Objectives
 
